@@ -7,18 +7,66 @@ from krita import DockWidget, Krita
 
 try:
     from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
-    from PyQt5.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap
+    from PyQt5.QtGui import (
+        QColor,
+        QIcon,
+        QImage,
+        QLinearGradient,
+        QPainter,
+        QPen,
+        QPixmap,
+    )
     from PyQt5.QtWidgets import QOpenGLWidget
-    from PyQt5.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
-                                 QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QVBoxLayout, QWidget)
+    from PyQt5.QtWidgets import (
+        QCheckBox,
+        QColorDialog,
+        QComboBox,
+        QDoubleSpinBox,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QPushButton,
+        QScrollArea,
+        QSizePolicy,
+        QSlider,
+        QStackedWidget,
+        QVBoxLayout,
+        QWidget,
+    )
 except ImportError:  # Krita 6
     from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
-    from PyQt6.QtGui import QColor, QIcon, QImage, QLinearGradient, QPainter, QPen, QPixmap
+    from PyQt6.QtGui import (
+        QColor,
+        QIcon,
+        QImage,
+        QLinearGradient,
+        QPainter,
+        QPen,
+        QPixmap,
+    )
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-    from PyQt6.QtWidgets import (QCheckBox, QColorDialog, QComboBox, QDoubleSpinBox, QFrame, QHBoxLayout, QLabel,
-                                 QLineEdit, QPushButton, QScrollArea, QSizePolicy, QSlider, QStackedWidget, QVBoxLayout, QWidget)
+    from PyQt6.QtWidgets import (
+        QCheckBox,
+        QColorDialog,
+        QComboBox,
+        QDoubleSpinBox,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QPushButton,
+        QScrollArea,
+        QSizePolicy,
+        QSlider,
+        QStackedWidget,
+        QVBoxLayout,
+        QWidget,
+    )
 
-_VENDOR = os.path.join(os.path.dirname(__file__), "vendor")  # numpy wheel for Krita's bundled Python 3.13
+_VENDOR = os.path.join(
+    os.path.dirname(__file__), "vendor"
+)  # numpy wheel for Krita's bundled Python 3.13
 if os.path.isdir(_VENDOR) and _VENDOR not in sys.path:
     sys.path.append(_VENDOR)
 
@@ -26,6 +74,7 @@ try:
     import numpy  # noqa: F401
     from . import renderer
     from .colorspace import MODELS
+
     _IMPORT_ERROR = None
 except ImportError as exc:  # numpy missing in this Krita build
     renderer = None
@@ -35,7 +84,11 @@ PRESETS_PATH = os.path.join(os.path.dirname(__file__), "presets.json")
 SETTINGS_GROUP, SETTINGS_KEY = "chroma_sphere", "state2"
 FULL_SIZE, DRAG_SIZE = (380, 300), (190, 150)  # CPU fallback sizes
 ASPECT = 520 / 410  # preview width / height
-GI_SAMPLES, GI_SPP, GI_SETTLE_MS = 256, 2, 200  # global illumination: total samples, per frame, idle delay
+GI_SAMPLES, GI_SPP, GI_SETTLE_MS = (
+    256,
+    2,
+    200,
+)  # global illumination: total samples, per frame, idle delay
 ACCENT = "#35a7ff"
 BASE_DEFAULT = "#8b6fd0"
 
@@ -47,14 +100,25 @@ SLOTS = (
     ("ground", "GROUND PLANE COLOR", "GROUND MODE"),
 )
 MATERIAL = (  # (key, label, readout format)
-    ("fog", "DEPTH FOG", "pct"), ("reflect", "REFLECTIVITY", "pct"), ("toon", "TOON SHADING (CEL)", "pct"), ("toon_bands", "TOON BANDS", "int"),
-    ("specular", "SPECULAR", "pct"), ("roughness", "ROUGHNESS", "pct"), ("ambient", "AMBIENT LIGHT", "pct"),
-    ("ao", "AMBIENT OCCLUSION", "num"), ("wrap", "SOFT WRAP", "pct"), ("sss", "TERMINATOR GLOW", "pct"),
+    ("fog", "DEPTH FOG", "pct"),
+    ("reflect", "REFLECTIVITY", "pct"),
+    ("toon", "TOON SHADING (CEL)", "pct"),
+    ("toon_bands", "TOON BANDS", "int"),
+    ("specular", "SPECULAR", "pct"),
+    ("roughness", "ROUGHNESS", "pct"),
+    ("ambient", "AMBIENT LIGHT", "pct"),
+    ("ao", "AMBIENT OCCLUSION", "num"),
+    ("wrap", "SOFT WRAP", "pct"),
+    ("sss", "TERMINATOR GLOW", "pct"),
     ("exposure", "EXPOSURE", "num"),
 )
 LIGHT_SLIDERS = (  # (field, label, readout format)
-    ("power", "POWER", "num"), ("az", "AROUND", "deg"), ("el", "HEIGHT", "deg"),
-    ("shadow", "SHADOW SHARPNESS", "shadow"), ("spec", "SPECULAR", "pct"), ("rim", "RIM / EDGE", "pct"),
+    ("power", "POWER", "num"),
+    ("az", "AROUND", "deg"),
+    ("el", "HEIGHT", "deg"),
+    ("shadow", "SHADOW SHARPNESS", "shadow"),
+    ("spec", "SPECULAR", "pct"),
+    ("rim", "RIM / EDGE", "pct"),
 )
 
 STYLE = """
@@ -85,8 +149,8 @@ QSlider::handle:horizontal { width:12px; height:12px; margin:-5px 0; border-radi
 
 # ---------------------------------------------------------------- helpers
 def hex_lerp(a, b, f):
-    ca = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
-    cb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    ca = [int(a[i : i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i : i + 2], 16) for i in (1, 3, 5)]
     return "#%02x%02x%02x" % tuple(round(x + (y - x) * f) for x, y in zip(ca, cb))
 
 
@@ -115,8 +179,13 @@ MARKER_X = 0.88
 
 def light_marker(az, el):
     """Light direction -> (x, y, behind) for its on-preview marker. x follows the light's left/right
-    component, y its height; `behind` marks lights from behind the subject (drawn hollow)."""
-    return (math.sin(math.radians(az)) * MARKER_X, el_to_y(el), math.cos(math.radians(az)) > 1e-6)
+    component, y its height; `behind` marks lights from behind the subject (drawn hollow).
+    """
+    return (
+        math.sin(math.radians(az)) * MARKER_X,
+        el_to_y(el),
+        math.cos(math.radians(az)) > 1e-6,
+    )
 
 
 def marker_to_az(x, behind):
@@ -136,17 +205,17 @@ def make_icon(kind):
         pen = QPen(QColor(color), 1.6)
         p.setPen(pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        if kind == "material":      # vertical sliders
+        if kind == "material":  # vertical sliders
             for x, y in ((5, 8), (11, 14), (17, 6)):
                 p.drawLine(x, 3, x, 19)
                 p.setBrush(QColor(color))
                 p.drawEllipse(QPointF(x, y), 2.3, 2.3)
-        elif kind == "time":        # horizontal sliders
+        elif kind == "time":  # horizontal sliders
             for y, x in ((6, 14), (11, 7), (16, 12)):
                 p.drawLine(3, y, 19, y)
                 p.setBrush(QColor(color))
                 p.drawEllipse(QPointF(x, y), 2.3, 2.3)
-        elif kind == "albedo":      # half-filled disc
+        elif kind == "albedo":  # half-filled disc
             p.drawEllipse(QPointF(11, 11), 7.5, 7.5)
             p.setBrush(QColor(color))
             p.drawChord(QRectF(3.5, 3.5, 15, 15), 90 * 16, 180 * 16)
@@ -176,6 +245,7 @@ def tool_button(kind, tip):
 # ---------------------------------------------------------------- widgets
 class GradientSlider(QWidget):
     """Horizontal 0..1 slider whose groove shows a gradient supplied by `stops()`."""
+
     valueChanged = pyqtSignal(float)
 
     def __init__(self, stops, parent=None):
@@ -217,6 +287,7 @@ class GradientSlider(QWidget):
 
 class HueCube(QWidget):
     """Saturation/brightness square + vertical hue strip."""
+
     changed = pyqtSignal(float, float, float)  # h, s, v in 0..1
 
     STRIP = 22
@@ -250,7 +321,11 @@ class HueCube(QWidget):
 
     def mousePressEvent(self, e):
         pt = QPointF(e.pos())
-        self._drag = "sv" if self._square().contains(pt) else "h" if self._strip().contains(pt) else None
+        self._drag = (
+            "sv"
+            if self._square().contains(pt)
+            else "h" if self._strip().contains(pt) else None
+        )
         if self._drag:
             self._apply(pt)
 
@@ -279,13 +354,20 @@ class HueCube(QWidget):
         p.fillRect(st, g)
         p.setPen(QPen(QColor(255, 255, 255), 2))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(sq.left() + self.s * sq.width(), sq.top() + (1 - self.v) * sq.height()), 5, 5)
+        p.drawEllipse(
+            QPointF(
+                sq.left() + self.s * sq.width(), sq.top() + (1 - self.v) * sq.height()
+            ),
+            5,
+            5,
+        )
         y = st.top() + self.h * st.height()
         p.drawRect(QRectF(st.left() - 1, y - 2, st.width() + 2, 4))
 
 
 class TimeLabels(QWidget):
     """Keyframe names aligned with the time slider; click one to jump there."""
+
     picked = pyqtSignal(float)
 
     def __init__(self, times, parent=None):
@@ -308,7 +390,10 @@ class TimeLabels(QWidget):
         fm = p.fontMetrics()
         for i, k in enumerate(self.times):
             name = k["name"]
-            x = min(max(self._x(i) - fm.horizontalAdvance(name) / 2, 0), self.width() - fm.horizontalAdvance(name))
+            x = min(
+                max(self._x(i) - fm.horizontalAdvance(name) / 2, 0),
+                self.width() - fm.horizontalAdvance(name),
+            )
             p.setPen(QColor(k.get("tint", "#cccccc")))
             p.drawText(QPointF(x, 12), name)
 
@@ -318,11 +403,15 @@ TRACK_TOP, TRACK_BOTTOM = 0.85, -0.85
 
 def el_to_y(el):
     """Light height (-90..90 deg) -> marker y in view NDC."""
-    return TRACK_BOTTOM + (min(max(el, -90), 90) + 90) / 180 * (TRACK_TOP - TRACK_BOTTOM)
+    return TRACK_BOTTOM + (min(max(el, -90), 90) + 90) / 180 * (
+        TRACK_TOP - TRACK_BOTTOM
+    )
 
 
 def y_to_el(y):
-    return min(max(-90 + (y - TRACK_BOTTOM) / (TRACK_TOP - TRACK_BOTTOM) * 180, -90), 90)
+    return min(
+        max(-90 + (y - TRACK_BOTTOM) / (TRACK_TOP - TRACK_BOTTOM) * 180, -90), 90
+    )
 
 
 class RenderView(QOpenGLWidget):
@@ -331,7 +420,9 @@ class RenderView(QOpenGLWidget):
     it shows `image` from the numpy renderer instead and emits gpuFailed.
 
     Markers are (id, x, y, colour, enabled, behind) in NDC, one per light. Drag a marker up/down for the
-    light's height and sideways to swing it around the subject. Clicking elsewhere picks the lit colour."""
+    light's height and sideways to swing it around the subject. Clicking elsewhere picks the lit colour.
+    """
+
     markerPressed = pyqtSignal(int)
     gpuFailed = pyqtSignal()
     markerDragged = pyqtSignal(int, float, float)  # light id, new NDC x, y
@@ -341,13 +432,17 @@ class RenderView(QOpenGLWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.image, self.markers, self.selected = None, [], None
-        self.scene = None             # (params, albedo hex) for the GPU path
-        self._settled = False         # True once nothing has changed for GI_SETTLE_MS: start/continue GI
+        self.scene = None  # (params, albedo hex) for the GPU path
+        self._settled = (
+            False  # True once nothing has changed for GI_SETTLE_MS: start/continue GI
+        )
         self._settle = QTimer(self)
         self._settle.setSingleShot(True)
         self._settle.timeout.connect(self._on_settled)
         self.gpu, self.gpu_failed = None, False
-        self._grabbing = False        # True while grabbing pixels for the colour picker (no markers)
+        self._grabbing = (
+            False  # True while grabbing pixels for the colour picker (no markers)
+        )
         self._drag = self._hover = None
         self.overlays = []  # (widget, anchor)
         self.setMouseTracking(True)
@@ -361,7 +456,9 @@ class RenderView(QOpenGLWidget):
 
     def _pt(self, x, y):
         r = self._rect()
-        return QPointF(r.center().x() + x * r.width() / 2, r.center().y() - y * r.height() / 2)
+        return QPointF(
+            r.center().x() + x * r.width() / 2, r.center().y() - y * r.height() / 2
+        )
 
     def _ndc_y(self, py):
         r = self._rect()
@@ -404,17 +501,30 @@ class RenderView(QOpenGLWidget):
 
     def _gi_active(self):
         """Path trace now? Only for realistic shading (toon and albedo view keep the fast renderer)."""
-        if self.gpu is None or self.gpu.pt_prog is None or self.scene is None or self._drag:
+        if (
+            self.gpu is None
+            or self.gpu.pt_prog is None
+            or self.scene is None
+            or self._drag
+        ):
             return False
         p = self.scene[0]
-        return bool(p.get("gi")) and not p.get("flat") and p.get("toon", 0) <= 0 and self._settled
+        return (
+            bool(p.get("gi"))
+            and not p.get("flat")
+            and p.get("toon", 0) <= 0
+            and self._settled
+        )
 
     # ---- OpenGL lifecycle (Qt makes our context current around these calls)
     def initializeGL(self):
         ctx = self.context()
-        ctx.aboutToBeDestroyed.connect(self._release_gl)  # e.g. when the docker is floated/re-docked
+        ctx.aboutToBeDestroyed.connect(
+            self._release_gl
+        )  # e.g. when the docker is floated/re-docked
         try:
             from .gpu import GpuScene
+
             self.gpu = GpuScene(ctx)
             self.gpu_failed = False
         except Exception as exc:  # no usable GL / PyQt6 build -> numpy fallback
@@ -428,7 +538,10 @@ class RenderView(QOpenGLWidget):
             self.doneCurrent()
 
     def _gpu_error(self, exc):
-        print("Chroma Sphere: GPU renderer unavailable (%s), using CPU (new light/material features off)" % exc)
+        print(
+            "Chroma Sphere: GPU renderer unavailable (%s), using CPU (new light/material features off)"
+            % exc
+        )
         self.gpu, self.gpu_failed = None, True
         QTimer.singleShot(0, self.gpuFailed.emit)
 
@@ -438,8 +551,14 @@ class RenderView(QOpenGLWidget):
             self.gpu.clear(0.149, 0.149, 0.149)
             if self.scene is not None:
                 dpr = self.devicePixelRatioF()
-                x, w, h = round(r.left() * dpr), round(r.width() * dpr), round(r.height() * dpr)
-                y = round(self.height() * dpr) - round(r.bottom() * dpr)  # GL counts from the bottom
+                x, w, h = (
+                    round(r.left() * dpr),
+                    round(r.width() * dpr),
+                    round(r.height() * dpr),
+                )
+                y = round(self.height() * dpr) - round(
+                    r.bottom() * dpr
+                )  # GL counts from the bottom
                 shown = False
                 if self._gi_active():
                     try:
@@ -451,7 +570,10 @@ class RenderView(QOpenGLWidget):
                             self.gpu.gi_show(self.scene[0], x, y, w, h)
                             shown = True
                     except Exception as exc:  # GI only: keep the fast renderer working
-                        print("Chroma Sphere: global illumination failed (%s), turned off" % exc)
+                        print(
+                            "Chroma Sphere: global illumination failed (%s), turned off"
+                            % exc
+                        )
                         self.gpu.pt_prog = None
                 if not shown:
                     try:
@@ -467,9 +589,14 @@ class RenderView(QOpenGLWidget):
                 p.drawImage(r, self.image)
         if not self._grabbing:
             self._paint_markers(p)
-            if self._gi_active() and self.gpu.samples < GI_SAMPLES:  # refinement progress
+            if (
+                self._gi_active() and self.gpu.samples < GI_SAMPLES
+            ):  # refinement progress
                 p.setPen(QColor(255, 255, 255, 150))
-                p.drawText(QPointF(r.right() - 120, r.bottom() - 8), "GI %d / %d" % (self.gpu.samples, GI_SAMPLES))
+                p.drawText(
+                    QPointF(r.right() - 120, r.bottom() - 8),
+                    "GI %d / %d" % (self.gpu.samples, GI_SAMPLES),
+                )
         p.end()
 
     def _paint_markers(self, p):
@@ -487,12 +614,16 @@ class RenderView(QOpenGLWidget):
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(c, 18, 18)
             p.setPen(QPen(col, 2))
-            p.setBrush(Qt.BrushStyle.NoBrush if behind else col)  # hollow = light from behind
+            p.setBrush(
+                Qt.BrushStyle.NoBrush if behind else col
+            )  # hollow = light from behind
             p.drawEllipse(c, 5, 5)
             for k in range(8):
                 a = k * math.pi / 4
-                p.drawLine(QPointF(c.x() + math.cos(a) * 8, c.y() + math.sin(a) * 8),
-                           QPointF(c.x() + math.cos(a) * 12, c.y() + math.sin(a) * 12))
+                p.drawLine(
+                    QPointF(c.x() + math.cos(a) * 8, c.y() + math.sin(a) * 8),
+                    QPointF(c.x() + math.cos(a) * 12, c.y() + math.sin(a) * 12),
+                )
             p.setPen(QColor(255, 255, 255, 220 if on else 90))
             p.drawText(QPointF(c.x() + 11, c.y() + 15), str(lid))
 
@@ -516,26 +647,45 @@ class RenderView(QOpenGLWidget):
         if self.gpu is not None:
             self._grabbing = True
             try:
-                img = self.grabFramebuffer()  # re-renders without markers, in device pixels
+                img = (
+                    self.grabFramebuffer()
+                )  # re-renders without markers, in device pixels
             finally:
                 self._grabbing = False
             k = img.width() / max(self.width(), 1)
-            self.picked.emit(img.pixelColor(min(int(pt.x() * k), img.width() - 1), min(int(pt.y() * k), img.height() - 1)))
+            self.picked.emit(
+                img.pixelColor(
+                    min(int(pt.x() * k), img.width() - 1),
+                    min(int(pt.y() * k), img.height() - 1),
+                )
+            )
         elif self.image is not None:
-            x = min(int((pt.x() - r.left()) / r.width() * self.image.width()), self.image.width() - 1)
-            y = min(int((pt.y() - r.top()) / r.height() * self.image.height()), self.image.height() - 1)
+            x = min(
+                int((pt.x() - r.left()) / r.width() * self.image.width()),
+                self.image.width() - 1,
+            )
+            y = min(
+                int((pt.y() - r.top()) / r.height() * self.image.height()),
+                self.image.height() - 1,
+            )
             self.picked.emit(self.image.pixelColor(x, y))
 
     def mouseMoveEvent(self, e):
         pt = QPointF(e.pos())
         if self._drag:
             r = self._rect()
-            self.markerDragged.emit(self._drag, (pt.x() - r.center().x()) / (r.width() / 2), self._ndc_y(pt.y()))
+            self.markerDragged.emit(
+                self._drag,
+                (pt.x() - r.center().x()) / (r.width() / 2),
+                self._ndc_y(pt.y()),
+            )
             return
         hover = self._marker_at(pt)
         if hover != self._hover:
             self._hover = hover
-            self.setCursor(Qt.CursorShape.SizeAllCursor if hover else Qt.CursorShape.ArrowCursor)
+            self.setCursor(
+                Qt.CursorShape.SizeAllCursor if hover else Qt.CursorShape.ArrowCursor
+            )
             self.update()
 
     def mouseReleaseEvent(self, _):
@@ -552,7 +702,9 @@ class RenderView(QOpenGLWidget):
 
 class LightCompass(QWidget):
     """Top-down direction picker. Centre = straight overhead, inner ring = horizon, outer edge = straight
-    below; up = behind the subject, down = towards the camera. Shows every light; drags the selected one."""
+    below; up = behind the subject, down = towards the camera. Shows every light; drags the selected one.
+    """
+
     changed = pyqtSignal(float, float)  # azimuth, elevation in degrees
 
     def __init__(self, parent=None):
@@ -599,20 +751,37 @@ class LightCompass(QWidget):
         f.setPointSizeF(max(f.pointSizeF() - 2, 6))
         p.setFont(f)
         p.setPen(QColor(130, 130, 136))
-        for text, x, y in (("BEHIND", 0, -rad - 2), ("CAMERA", 0, rad + 10), ("L", -rad - 8, 4), ("R", rad + 8, 4)):
+        for text, x, y in (
+            ("BEHIND", 0, -rad - 2),
+            ("CAMERA", 0, rad + 10),
+            ("L", -rad - 8, 4),
+            ("R", rad + 8, 4),
+        ):
             w = p.fontMetrics().horizontalAdvance(text)
             p.drawText(QPointF(c.x() + x - w / 2, c.y() + y), text)
         for lid, az, el, color, on in self.lights:
             pt = self._pos(az, el)
             col = QColor(color)
             col.setAlpha(255 if on else 80)
-            p.setPen(QPen(QColor(255, 255, 255) if lid == self.selected else QColor(0, 0, 0, 160), 2 if lid == self.selected else 1))
+            p.setPen(
+                QPen(
+                    (
+                        QColor(255, 255, 255)
+                        if lid == self.selected
+                        else QColor(0, 0, 0, 160)
+                    ),
+                    2 if lid == self.selected else 1,
+                )
+            )
             p.setBrush(col)
-            p.drawEllipse(pt, 7 if lid == self.selected else 5, 7 if lid == self.selected else 5)
+            p.drawEllipse(
+                pt, 7 if lid == self.selected else 5, 7 if lid == self.selected else 5
+            )
 
 
 class ParamSlider(QWidget):
     """Title + value readout above a plain slider, bound to a renderer param."""
+
     changed = pyqtSignal(str, float)
 
     def __init__(self, key, title, fmt):
@@ -699,12 +868,19 @@ class Popup(QFrame):
     def fit(self, max_height):
         """Size to the content, capped at max_height (the body scrolls beyond that)."""
         m = self.layout().contentsMargins()
-        chrome = m.top() + m.bottom() + self._head.sizeHint().height() + self.layout().spacing()
+        chrome = (
+            m.top()
+            + m.bottom()
+            + self._head.sizeHint().height()
+            + self.layout().spacing()
+        )
         content = self.body.sizeHint()
         h = min(chrome + content.height() + 2, max_height)
         scrolling = h < chrome + content.height() + 2
         bar = self.scroll.verticalScrollBar().sizeHint().width() if scrolling else 0
-        self.setFixedSize(content.width() + m.left() + m.right() + bar, max(h, chrome + 40))
+        self.setFixedSize(
+            content.width() + m.left() + m.right() + bar, max(h, chrome + 40)
+        )
 
 
 def popup(title, parent, reset=None):
@@ -725,7 +901,12 @@ class ChromaSphereDocker(DockWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         if renderer is None:
-            lay.addWidget(QLabel("Chroma Sphere needs numpy, which this Krita build lacks:\n%s" % _IMPORT_ERROR))
+            lay.addWidget(
+                QLabel(
+                    "Chroma Sphere needs numpy, which this Krita build lacks:\n%s"
+                    % _IMPORT_ERROR
+                )
+            )
             return
 
         self.times = load_times()
@@ -769,7 +950,11 @@ class ChromaSphereDocker(DockWidget):
         self._build_lights_popup()
         self._build_shape_popup()
         self._build_time_bar()
-        self.popups = {self.btn_mat: self.mat_popup, self.btn_lights: self.lights_popup, self.btn_shape: self.shape_popup}
+        self.popups = {
+            self.btn_mat: self.mat_popup,
+            self.btn_lights: self.lights_popup,
+            self.btn_shape: self.shape_popup,
+        }
         for btn in self.popups:
             btn.clicked.connect(lambda _=False, b=btn: self._toggle_popup(b))
         self.btn_time.setChecked(self.ui["time_bar"])
@@ -789,7 +974,9 @@ class ChromaSphereDocker(DockWidget):
             sw.addWidget(b)
         sw.addStretch(1)
         self.eyedrop = QPushButton("From FG")
-        self.eyedrop.setToolTip("Copy Krita's foreground colour into the selected swatch")
+        self.eyedrop.setToolTip(
+            "Copy Krita's foreground colour into the selected swatch"
+        )
         self.eyedrop.clicked.connect(self._from_fg)
         self.preview = QPushButton()
         self.preview.setFixedSize(40, 30)
@@ -872,8 +1059,10 @@ class ChromaSphereDocker(DockWidget):
         label = QLabel("GLOBAL ILLUMINATION")
         label.setObjectName("head")
         self.gi_sw = QCheckBox()
-        self.gi_sw.setToolTip("Path-traced bounce light and colour bleeding. Refines for ~1-2 s after each change;\n"
-                              "toon shading and albedo view use the fast renderer instead.")
+        self.gi_sw.setToolTip(
+            "Path-traced bounce light and colour bleeding. Refines for ~1-2 s after each change;\n"
+            "toon shading and albedo view use the fast renderer instead."
+        )
         self.gi_sw.toggled.connect(lambda on: self._set_param("gi", bool(on)))
         row.addWidget(label, 1)
         row.addWidget(self.gi_sw)
@@ -904,17 +1093,23 @@ class ChromaSphereDocker(DockWidget):
         self.light_color = QPushButton()
         self.light_color.setFixedSize(26, 18)
         self.light_color.setToolTip("Light colour")
-        self.light_color.clicked.connect(lambda: self._pick_param_color(self._lk("color")))
+        self.light_color.clicked.connect(
+            lambda: self._pick_param_color(self._lk("color"))
+        )
         self.light_on = QCheckBox()
         self.light_on.setToolTip("Light on/off")
-        self.light_on.toggled.connect(lambda on: self._set_param(self._lk("on"), bool(on)))
+        self.light_on.toggled.connect(
+            lambda on: self._set_param(self._lk("on"), bool(on))
+        )
         head.addWidget(self.light_title, 1)
         head.addWidget(self.light_color)
         head.addWidget(self.light_on)
         pl.addLayout(head)
 
         self.compass = LightCompass()
-        self.compass.setToolTip("Drag to aim the selected light. Centre = overhead, ring = horizon, edge = below.")
+        self.compass.setToolTip(
+            "Drag to aim the selected light. Centre = overhead, ring = horizon, edge = below."
+        )
         self.compass.changed.connect(self._on_compass)
         pl.addWidget(self.compass)
 
@@ -969,8 +1164,12 @@ class ChromaSphereDocker(DockWidget):
         tl.setSpacing(0)
         labels = TimeLabels(self.times)
         labels.picked.connect(self._on_time)
-        self.time_slider = GradientSlider(lambda: [QColor(c) for c in
-                                                   ("#ffb070", "#7fc8ff", "#ffc070", "#ff6a30", "#3a4aa0")])
+        self.time_slider = GradientSlider(
+            lambda: [
+                QColor(c)
+                for c in ("#ffb070", "#7fc8ff", "#ffc070", "#ff6a30", "#3a4aa0")
+            ]
+        )
         self.time_slider.valueChanged.connect(self._on_time)
         tl.addWidget(labels)
         tl.addWidget(self.time_slider)
@@ -1000,10 +1199,14 @@ class ChromaSphereDocker(DockWidget):
     # ---------------------------------------------------------------- state
     def _load_state(self):
         try:
-            s = json.loads(Krita.instance().readSetting(SETTINGS_GROUP, SETTINGS_KEY, "") or "{}")
+            s = json.loads(
+                Krita.instance().readSetting(SETTINGS_GROUP, SETTINGS_KEY, "") or "{}"
+            )
         except ValueError:
             s = {}
-        self.params.update({k: v for k, v in s.get("params", {}).items() if k in renderer.DEFAULTS})
+        self.params.update(
+            {k: v for k, v in s.get("params", {}).items() if k in renderer.DEFAULTS}
+        )
         self.base = s.get("base", self.base)
         self.active = min(s.get("active", 0), len(SLOTS) - 1)
         self.time_t = s.get("time", self.time_t)
@@ -1011,9 +1214,20 @@ class ChromaSphereDocker(DockWidget):
         self.ui.update(s.get("ui", {}))
 
     def _save_state(self):
-        Krita.instance().writeSetting(SETTINGS_GROUP, SETTINGS_KEY, json.dumps(
-            {"params": self.params, "base": self.base, "active": self.active, "time": self.time_t,
-             "mode": self.mode.currentText(), "ui": self.ui}))
+        Krita.instance().writeSetting(
+            SETTINGS_GROUP,
+            SETTINGS_KEY,
+            json.dumps(
+                {
+                    "params": self.params,
+                    "base": self.base,
+                    "active": self.active,
+                    "time": self.time_t,
+                    "mode": self.mode.currentText(),
+                    "ui": self.ui,
+                }
+            ),
+        )
 
     def _slot_color(self, i=None):
         key = SLOTS[self.active if i is None else i][0]
@@ -1043,7 +1257,10 @@ class ChromaSphereDocker(DockWidget):
             b.setText(("● " if s == self.params["shape"] else "   ") + s.capitalize())
         for i, b in enumerate(self.sw_btns):
             ring = "3px solid #ffffff" if i == self.active else "2px solid #111111"
-            b.setStyleSheet("background:%s; border:%s; border-radius:15px;" % (self._slot_color(i).name(), ring))
+            b.setStyleSheet(
+                "background:%s; border:%s; border-radius:15px;"
+                % (self._slot_color(i).name(), ring)
+            )
         c = self._slot_color()
         self.preview.setStyleSheet("background:%s; border:1px solid #111;" % c.name())
         self.hex.setText(c.name())
@@ -1053,7 +1270,9 @@ class ChromaSphereDocker(DockWidget):
         self.cube.set_hsv(h, s, v)
         if self.mode.currentText() != "Hue Cube":
             vals = self._vals(c)
-            for (sl, spin), val, (lo, hi) in zip(self.chan_widgets, vals, self.model.ranges):
+            for (sl, spin), val, (lo, hi) in zip(
+                self.chan_widgets, vals, self.model.ranges
+            ):
                 sl.setValue((val - lo) / (hi - lo))
                 spin.setValue(val)
         self._busy = False
@@ -1063,18 +1282,34 @@ class ChromaSphereDocker(DockWidget):
         for n, b in enumerate(self.light_tabs, 1):
             b.setChecked(n == sel)
             on = p[renderer.lkey(n, "on")]
-            b.setStyleSheet("border-bottom:3px solid %s; %s" % (
-                p[renderer.lkey(n, "color")] if on else "#444", "background:#2a3a4c;" if n == sel else ""))
-        self.light_title.setText("Light %d - %s" % (sel, renderer.LIGHT_DEFAULTS[sel - 1]["name"]))
-        self.light_color.setStyleSheet("background:%s; border:1px solid #111;" % p[self._lk("color")])
+            b.setStyleSheet(
+                "border-bottom:3px solid %s; %s"
+                % (
+                    p[renderer.lkey(n, "color")] if on else "#444",
+                    "background:#2a3a4c;" if n == sel else "",
+                )
+            )
+        self.light_title.setText(
+            "Light %d - %s" % (sel, renderer.LIGHT_DEFAULTS[sel - 1]["name"])
+        )
+        self.light_color.setStyleSheet(
+            "background:%s; border:1px solid #111;" % p[self._lk("color")]
+        )
         self.light_on.setChecked(bool(p[self._lk("on")]))
         for field, ps in self.light_sliders.items():
             ps.key = self._lk(field)
             ps.set_value(p[ps.key])
         self.compass.selected = sel
-        self.compass.lights = [(n, p[renderer.lkey(n, "az")], p[renderer.lkey(n, "el")],
-                                p[renderer.lkey(n, "color")], p[renderer.lkey(n, "on")])
-                               for n in range(1, renderer.LIGHT_COUNT + 1)]
+        self.compass.lights = [
+            (
+                n,
+                p[renderer.lkey(n, "az")],
+                p[renderer.lkey(n, "el")],
+                p[renderer.lkey(n, "color")],
+                p[renderer.lkey(n, "on")],
+            )
+            for n in range(1, renderer.LIGHT_COUNT + 1)
+        ]
         self.compass.update()
 
     def _hsv(self, c):
@@ -1106,7 +1341,9 @@ class ChromaSphereDocker(DockWidget):
         self.chan_widgets = []
         if name != "Hue Cube":
             self.model = MODELS[name]
-            for i, (label, (lo, hi)) in enumerate(zip(self.model.names, self.model.ranges)):
+            for i, (label, (lo, hi)) in enumerate(
+                zip(self.model.names, self.model.ranges)
+            ):
                 row = QHBoxLayout()
                 sl = GradientSlider(lambda i=i: self._channel_stops(i))
                 sl.valueChanged.connect(lambda u, i=i: self._on_channel(i, u))
@@ -1196,7 +1433,9 @@ class ChromaSphereDocker(DockWidget):
         self._schedule(True)
 
     def _on_marker_drag(self, n, x, y):
-        _mx, _my, behind = light_marker(self.params[renderer.lkey(n, "az")], self.params[renderer.lkey(n, "el")])
+        _mx, _my, behind = light_marker(
+            self.params[renderer.lkey(n, "az")], self.params[renderer.lkey(n, "el")]
+        )
         self.params[renderer.lkey(n, "az")] = marker_to_az(x, behind)
         self.params[renderer.lkey(n, "el")] = y_to_el(y)
         self._sync_ui()
@@ -1208,7 +1447,11 @@ class ChromaSphereDocker(DockWidget):
     # ---------------------------------------------------------------- krita sync
     def _view(self):
         w = Krita.instance().activeWindow()
-        return w.activeView() if w and w.activeView() and w.activeView().document() else None
+        return (
+            w.activeView()
+            if w and w.activeView() and w.activeView().document()
+            else None
+        )
 
     def _from_fg(self):
         v = self._view()
@@ -1222,6 +1465,7 @@ class ChromaSphereDocker(DockWidget):
         v = self._view()
         if v:
             from krita import ManagedColor
+
             v.setForeGroundColor(ManagedColor.fromQColor(qc, v.canvas()))
 
     # ---------------------------------------------------------------- render
@@ -1235,14 +1479,27 @@ class ChromaSphereDocker(DockWidget):
         m = []
         if self.ui["icons"]:
             for n in range(1, renderer.LIGHT_COUNT + 1):
-                x, y, behind = light_marker(p[renderer.lkey(n, "az")], p[renderer.lkey(n, "el")])
-                m.append((n, x, y, p[renderer.lkey(n, "color")], p[renderer.lkey(n, "on")], behind))
+                x, y, behind = light_marker(
+                    p[renderer.lkey(n, "az")], p[renderer.lkey(n, "el")]
+                )
+                m.append(
+                    (
+                        n,
+                        x,
+                        y,
+                        p[renderer.lkey(n, "color")],
+                        p[renderer.lkey(n, "on")],
+                        behind,
+                    )
+                )
         self.view.markers = m
         self.view.selected = self.ui["light"]
 
     def _render(self, fast):
         self.view.set_scene(dict(self.params), self.base)
-        if self.view.gpu_failed:  # numpy fallback renders an image; the GPU path draws in paintGL
+        if (
+            self.view.gpu_failed
+        ):  # numpy fallback renders an image; the GPU path draws in paintGL
             w, h = DRAG_SIZE if fast else FULL_SIZE
             arr = renderer.render(self.params, w, h, self.base)
             self._arr = arr  # keep the buffer alive for QImage

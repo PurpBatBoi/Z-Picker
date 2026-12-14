@@ -1,0 +1,4 @@
+[tool.black]
+# Krita's bundled Python is 3.13. vendor/ holds a third-party numpy wheel: never reformat it.
+target-version = ["py313"]
+extend-exclude = "pykrita/chroma_sphere/vendor/"

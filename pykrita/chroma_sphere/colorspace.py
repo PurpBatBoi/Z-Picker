@@ -1,4 +1,5 @@
 """Colour models for the picker sliders. Each model converts sRGB floats (0..1) to/from display values."""
+
 import colorsys
 
 
@@ -27,7 +28,7 @@ def rgb_to_lab(r, g, b):
 def lab_to_rgb(L, a, b):
     fy = (L + 16) / 116
     fx, fz = fy + a / 500, fy - b / 200
-    inv = lambda t: t ** 3 if t ** 3 > 0.008856 else (t - 16 / 116) / 7.787
+    inv = lambda t: t**3 if t**3 > 0.008856 else (t - 16 / 116) / 7.787
     x, y, z = inv(fx) * _XN, inv(fy), inv(fz) * _ZN
     r = 3.2406 * x - 1.5372 * y - 0.4986 * z
     g = -0.9689 * x + 1.8758 * y + 0.0415 * z
@@ -50,18 +51,36 @@ class Model:
     """names/ranges describe the display values; to_vals/from_vals convert from/to sRGB floats."""
 
     def __init__(self, names, ranges, to_vals, from_vals):
-        self.names, self.ranges, self.to_vals, self.from_vals = names, ranges, to_vals, from_vals
+        self.names, self.ranges, self.to_vals, self.from_vals = (
+            names,
+            ranges,
+            to_vals,
+            from_vals,
+        )
 
 
 MODELS = {
-    "HSB": Model("HSB", [(0, 360), (0, 100), (0, 100)],
-                 lambda r, g, b: tuple(x * k for x, k in zip(colorsys.rgb_to_hsv(r, g, b), (360, 100, 100))),
-                 lambda h, s, v: colorsys.hsv_to_rgb((h % 360) / 360, min(max(s, 0), 100) / 100, min(max(v, 0), 100) / 100)),
-    "RGB": Model("RGB", [(0, 255)] * 3,
-                 lambda r, g, b: (r * 255, g * 255, b * 255),
-                 lambda r, g, b: (r / 255, g / 255, b / 255)),
+    "HSB": Model(
+        "HSB",
+        [(0, 360), (0, 100), (0, 100)],
+        lambda r, g, b: tuple(
+            x * k for x, k in zip(colorsys.rgb_to_hsv(r, g, b), (360, 100, 100))
+        ),
+        lambda h, s, v: colorsys.hsv_to_rgb(
+            (h % 360) / 360, min(max(s, 0), 100) / 100, min(max(v, 0), 100) / 100
+        ),
+    ),
+    "RGB": Model(
+        "RGB",
+        [(0, 255)] * 3,
+        lambda r, g, b: (r * 255, g * 255, b * 255),
+        lambda r, g, b: (r / 255, g / 255, b / 255),
+    ),
     "LAB": Model("LAB", [(0, 100), (-128, 127), (-128, 127)], rgb_to_lab, lab_to_rgb),
-    "CMYK": Model("CMYK", [(0, 100)] * 4,
-                  lambda r, g, b: tuple(x * 100 for x in rgb_to_cmyk(r, g, b)),
-                  lambda c, m, y, k: cmyk_to_rgb(c / 100, m / 100, y / 100, k / 100)),
+    "CMYK": Model(
+        "CMYK",
+        [(0, 100)] * 4,
+        lambda r, g, b: tuple(x * 100 for x in rgb_to_cmyk(r, g, b)),
+        lambda c, m, y, k: cmyk_to_rgb(c / 100, m / 100, y / 100, k / 100),
+    ),
 }
