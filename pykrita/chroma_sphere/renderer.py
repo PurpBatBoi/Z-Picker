@@ -1,4 +1,4 @@
-"""Pure-numpy renderer for Chroma Sphere: ray-marched SDF shapes under a
+"""Pure-numpy renderer for Z-Picker: ray-marched SDF shapes under a
 physically-flavoured light rig. No Qt/Krita imports so it can be tested alone.
 
 All colours in `params` are "#rrggbb" sRGB strings; shading happens in linear light.
@@ -7,13 +7,30 @@ All colours in `params` are "#rrggbb" sRGB strings; shading happens in linear li
 import math
 import numpy as np
 
-SHAPES = ("sphere", "egg", "cube", "cylinder", "torus")
+SHAPES = (
+    "sphere",
+    "egg",
+    "cube",
+    "cylinder",
+    "torus",
+    "pyramid",
+    "planes_head",
+    "wolf_head",
+)
+SHAPE_LABELS = {
+    "planes_head": "Planes of the Head",
+    "wolf_head": "Wolf Head",
+}  # others: capitalised
+# Mesh shapes: signed distance grids in meshes/, baked from models by tools/bake_mesh_sdf.py.
+# The GPU renderer samples them; the CPU fallback draws a sphere instead.
+MESH_SHAPES = {"planes_head": "planes_head.npz", "wolf_head": "wolf_head.npz"}
 
 LIGHT_COUNT = 4
 # Per-light settings, stored flat as "l<n>_<field>" (n = 1..4) so they persist and interpolate like any param.
 #   on, color, power, az (deg; 0 = behind the subject, +90 = right, 180 = from the camera),
 #   el (deg above horizon), shadow (cast shadow softness: 0 = no shadow, higher = sharper),
-#   spec (specular amount), rim (edge highlight amount)
+#   size (angular radius of the light in deg; global illumination uses it instead of shadow:
+#   0 = hard shadow, larger = softer), spec (specular amount), rim (edge highlight amount)
 LIGHT_DEFAULTS = (
     {
         "name": "Key",
@@ -23,6 +40,7 @@ LIGHT_DEFAULTS = (
         "az": 125.0,
         "el": 48.0,
         "shadow": 6.0,
+        "size": 2.5,
         "spec": 1.0,
         "rim": 0.0,
     },
@@ -34,6 +52,7 @@ LIGHT_DEFAULTS = (
         "az": -25.0,
         "el": 35.0,
         "shadow": 0.0,
+        "size": 5.0,
         "spec": 0.5,
         "rim": 1.0,
     },
@@ -45,6 +64,7 @@ LIGHT_DEFAULTS = (
         "az": 0.0,
         "el": 88.0,
         "shadow": 4.0,
+        "size": 4.0,
         "spec": 0.3,
         "rim": 0.0,
     },
@@ -56,16 +76,18 @@ LIGHT_DEFAULTS = (
         "az": 180.0,
         "el": -55.0,
         "shadow": 0.0,
+        "size": 8.0,
         "spec": 0.2,
         "rim": 0.0,
     },
 )
-LIGHT_FIELDS = ("on", "color", "power", "az", "el", "shadow", "spec", "rim")
+LIGHT_FIELDS = ("on", "color", "power", "az", "el", "shadow", "size", "spec", "rim")
 LIGHT_RANGES = {
     "power": (0, 3),
     "az": (-180, 180),
     "el": (-90, 90),
     "shadow": (0, 24),
+    "size": (0, 20),
     "spec": (0, 1.5),
     "rim": (0, 2),
 }
@@ -84,7 +106,8 @@ DEFAULTS = {
     "specular": 0.45,
     "roughness": 0.35,
     "wrap": 0.15,  # soft diffuse wrap (skin/clay feel)
-    "sss": 0.25,  # saturated glow along the terminator
+    "sss": 0.25,  # subsurface scattering: share of diffuse light that travels under the surface
+    "sss_radius": 0.15,  # how far light travels inside (scene units; the shapes are 2 tall)
     "exposure": 1.0,
     "fog": 0.0,
     "reflect": 0.0,
@@ -94,7 +117,31 @@ DEFAULTS = {
     "aa": True,  # 2x2 supersampled anti-aliasing (GPU path)
     "gi": False,  # global illumination: progressive path tracing when idle (GPU path)
     "flat": False,  # albedo view: unlit flat colours
+    "faceted": False,  # flat faces instead of smooth shading (models: their triangles)
+    "facets": 16,  # built-in shapes' flat faces: cells around the shape (rounded to a multiple of 4)
+    "rotation": 0.0,  # degrees the shapes are turned about the vertical axis
+    "metallic": 0.0,  # 0 = dielectric (paint, plastic), 1 = metal: reflects in its own colour
+    "glass": 0.0,  # transparency: 1 = clear glass tinted by the shape colour
+    "ior": 1.5,  # glass index of refraction (water 1.33, glass 1.5, diamond 2.42)
+    "glass_density": 1.0,  # how deep the glass colour gets through the shape's full height
+    "hdri": "",  # path of a Radiance .hdr environment image; "" = the gradient sky
+    "hdri_strength": 1.0,
+    "hdri_rotation": 0.0,  # degrees
+    "emission": 0.0,  # the shapes glow in their own colour (GI: and light the scene)
+    "ground_reflect": 0.0,  # ground plane reflectivity
+    "ground_rough": 0.3,  # ground plane roughness (blur of its reflection)
+    "tonemap": "soft",  # one of TONEMAPS
+    # global illumination only
+    "gi_samples": 256,  # samples per pixel before refinement stops
+    "gi_bounces": 4,  # light bounces per path
+    "gi_clamp": 16.0,
+    "gi_denoise": 0.5,  # edge-preserving smoothing of the noise while samples add up  # brightest a single path may be: removes rare bright speckles (fireflies)
+    "dof_aperture": 0.0,  # lens radius: 0 = everything sharp
+    "dof_focus": 5.3,  # distance from the camera that is in focus (5.3 = front of the main shape)
 }
+# Tone mapping: "soft" = linear with a gentle highlight roll-off, "agx" = AgX (filmic, keeps
+# saturated highlights from skewing hue), "aces" = ACES fitted curve (contrasty, filmic).
+TONEMAPS = ("soft", "agx", "aces")
 for _n, _light in enumerate(LIGHT_DEFAULTS, 1):
     DEFAULTS.update({lkey(_n, f): _light[f] for f in LIGHT_FIELDS})
 
@@ -105,12 +152,30 @@ RANGES = {
     "roughness": (0.05, 1),
     "wrap": (0, 1),
     "sss": (0, 1),
+    "sss_radius": (0.01, 1),
     "exposure": (0.3, 2.5),
     "ao": (0, 2),
     "fog": (0, 1),
     "reflect": (0, 1),
     "toon": (0, 1),
     "toon_bands": (2, 6),
+    "rotation": (-180, 180),
+    "facets": (8, 48),
+    "emission": (0, 4),
+    "metallic": (0, 1),
+    "glass": (0, 1),
+    "ior": (1.0, 2.5),
+    "glass_density": (0, 4),
+    "hdri_strength": (0, 4),
+    "hdri_rotation": (-180, 180),
+    "gi_denoise": (0, 1),
+    "ground_reflect": (0, 1),
+    "ground_rough": (0.05, 1),
+    "gi_samples": (64, 2048),
+    "gi_bounces": (1, 8),
+    "gi_clamp": (1, 64),
+    "dof_aperture": (0, 0.3),
+    "dof_focus": (2, 20),
 }
 for _n in range(1, LIGHT_COUNT + 1):
     RANGES.update({lkey(_n, f): r for f, r in LIGHT_RANGES.items()})
@@ -191,14 +256,45 @@ def _torus(q):
     return np.hypot(np.linalg.norm(q[:, :2], axis=1) - 0.68, q[:, 2]) - 0.32
 
 
+PYRAMID_BASE = 1.7  # base edge; height 2 (y = -1 .. 1)
+
+
+def _pyramid(q):
+    # Inigo Quilez's square pyramid (base edge 1, height h, base at y = 0) plus the distance to the
+    # base square, which his version leaves out (it overestimates below the base); scaled to fit
+    s = PYRAMID_BASE
+    h = 2.0 / s
+    m2 = h * h + 0.25
+    x, z = np.abs(q[:, 0]) / s, np.abs(q[:, 2]) / s
+    y = (q[:, 1] + 1.0) / s
+    x, z = np.maximum(x, z) - 0.5, np.minimum(x, z) - 0.5
+    qx, qy, qz = z, h * y - 0.5 * x, h * x + 0.5 * y
+    sx = np.maximum(-qx, 0.0)
+    t = np.clip((qy - 0.5 * z) / (m2 + 0.25), 0.0, 1.0)
+    a = m2 * (qx + sx) ** 2 + qy * qy
+    b = m2 * (qx + 0.5 * t) ** 2 + (qy - m2 * t) ** 2
+    d2 = np.where(np.minimum(qy, -qx * m2 - qy * 0.5) > 0.0, 0.0, np.minimum(a, b))
+    faces = np.sqrt((d2 + qz * qz) / m2)
+    base = np.sqrt(
+        np.maximum(x, 0) ** 2 + np.maximum(z, 0) ** 2 + y * y
+    )  # the formula skips the base
+    return np.minimum(faces, base) * np.sign(np.maximum(qz, -y)) * s
+
+
 _SHAPE_FN = {
     "sphere": _sphere,
     "egg": _egg,
     "cube": _cube,
     "cylinder": _cylinder,
     "torus": _torus,
+    "pyramid": _pyramid,
 }
-_SHAPE_YAW = {"cube": 30.0, "torus": 35.0}
+_SHAPE_YAW = {"cube": 30.0, "torus": 35.0, "pyramid": 30.0}
+
+
+def shape_yaw(p):
+    """Yaw in degrees the shapes are drawn at: the shape's own angle plus the rotation slider."""
+    return _SHAPE_YAW.get(p["shape"], 0.0) + p["rotation"]
 
 
 def _yaw_matrix(deg):
@@ -208,9 +304,8 @@ def _yaw_matrix(deg):
 
 
 class _Scene:
-    def __init__(self, shape, scale_cache=None):
+    def __init__(self, shape, yaw):
         self.fn = _SHAPE_FN.get(shape, _sphere)
-        yaw = _SHAPE_YAW.get(shape, 0.0)
         self.objs = [
             (np.array(c), s, _yaw_matrix(yaw + extra)) for c, s, extra in OBJECTS
         ]
@@ -284,7 +379,7 @@ def render(params, width, height, albedo_hex):
         rim=p["l2_power"] * p["l2_on"],
         shadow_softness=max(p["l1_shadow"], 1.0),
     )
-    scene = _Scene(p["shape"])
+    scene = _Scene(p["shape"], shape_yaw(p))
     fwd, right, up = _camera()
     xs = (np.arange(width) + 0.5) / width * 2 - 1
     ys = 1 - (np.arange(height) + 0.5) / height * 2

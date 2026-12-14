@@ -20,6 +20,7 @@ try:
     from PyQt5.QtWidgets import (
         QCheckBox,
         QColorDialog,
+        QFileDialog,
         QComboBox,
         QDoubleSpinBox,
         QFrame,
@@ -49,6 +50,7 @@ except ImportError:  # Krita 6
     from PyQt6.QtWidgets import (
         QCheckBox,
         QColorDialog,
+        QFileDialog,
         QComboBox,
         QDoubleSpinBox,
         QFrame,
@@ -84,11 +86,7 @@ PRESETS_PATH = os.path.join(os.path.dirname(__file__), "presets.json")
 SETTINGS_GROUP, SETTINGS_KEY = "chroma_sphere", "state2"
 FULL_SIZE, DRAG_SIZE = (380, 300), (190, 150)  # CPU fallback sizes
 ASPECT = 520 / 410  # preview width / height
-GI_SAMPLES, GI_SPP, GI_SETTLE_MS = (
-    256,
-    2,
-    200,
-)  # global illumination: total samples, per frame, idle delay
+GI_SPP, GI_SETTLE_MS = 2, 200  # global illumination: samples per frame, idle delay (ms)
 ACCENT = "#35a7ff"
 BASE_DEFAULT = "#8b6fd0"
 
@@ -106,17 +104,39 @@ MATERIAL = (  # (key, label, readout format)
     ("toon_bands", "TOON BANDS", "int"),
     ("specular", "SPECULAR", "pct"),
     ("roughness", "ROUGHNESS", "pct"),
+    ("metallic", "METALLIC", "pct"),
+    ("glass", "GLASS", "pct"),
+    ("ior", "GLASS IOR", "num2"),
+    ("glass_density", "GLASS COLOUR DEPTH", "num"),
     ("ambient", "AMBIENT LIGHT", "pct"),
     ("ao", "AMBIENT OCCLUSION", "num"),
     ("wrap", "SOFT WRAP", "pct"),
-    ("sss", "TERMINATOR GLOW", "pct"),
+    ("sss", "SUBSURFACE", "pct"),
+    ("sss_radius", "SUBSURFACE RADIUS", "num2"),
+    ("emission", "EMISSION", "num"),
+    ("ground_reflect", "GROUND REFLECTIVITY", "pct"),
+    ("ground_rough", "GROUND ROUGHNESS", "pct"),
     ("exposure", "EXPOSURE", "num"),
 )
+GI_SLIDERS = (  # shown under the global illumination switch; only the path tracer uses them
+    ("gi_samples", "GI SAMPLES", "int"),
+    ("gi_bounces", "GI BOUNCES", "int"),
+    ("gi_clamp", "FIREFLY CLAMP", "num"),
+    ("gi_denoise", "DENOISE", "pct"),
+    ("dof_aperture", "DEPTH OF FIELD (GI)", "pct"),
+    ("dof_focus", "FOCUS DISTANCE (GI)", "num"),
+)
+ENV_SLIDERS = (  # shown with the HDRI loader
+    ("hdri_strength", "HDRI STRENGTH", "num"),
+    ("hdri_rotation", "HDRI ROTATION", "deg"),
+)
+TONEMAP_LABELS = {"soft": "Soft roll-off", "agx": "AgX", "aces": "ACES"}
 LIGHT_SLIDERS = (  # (field, label, readout format)
     ("power", "POWER", "num"),
     ("az", "AROUND", "deg"),
     ("el", "HEIGHT", "deg"),
     ("shadow", "SHADOW SHARPNESS", "shadow"),
+    ("size", "LIGHT SIZE (GI)", "angle"),
     ("spec", "SPECULAR", "pct"),
     ("rim", "RIM / EDGE", "pct"),
 )
@@ -174,6 +194,10 @@ def time_params(times, t):
     return out
 
 
+def shape_label(shape):
+    return renderer.SHAPE_LABELS.get(shape, shape.capitalize())
+
+
 MARKER_X = 0.88
 
 
@@ -223,6 +247,10 @@ def make_icon(kind):
             p.drawEllipse(QPointF(11, 9), 5.5, 5.5)
             p.drawLine(8, 16, 14, 16)
             p.drawLine(9, 19, 13, 19)
+        elif kind == "channels":  # colour channel rows: swatch + slider
+            for y in (6, 11, 16):
+                p.drawLine(9, y, 19, y)
+                p.fillRect(QRectF(2.5, y - 2, 4, 4), QColor(color))
         elif kind == "globe":
             p.drawEllipse(QPointF(11, 11), 7.5, 7.5)
             p.drawEllipse(QPointF(11, 11), 3.2, 7.5)
@@ -516,6 +544,9 @@ class RenderView(QOpenGLWidget):
             and self._settled
         )
 
+    def _gi_target(self):
+        return int(round(self.scene[0]["gi_samples"]))
+
     # ---- OpenGL lifecycle (Qt makes our context current around these calls)
     def initializeGL(self):
         ctx = self.context()
@@ -539,7 +570,7 @@ class RenderView(QOpenGLWidget):
 
     def _gpu_error(self, exc):
         print(
-            "Chroma Sphere: GPU renderer unavailable (%s), using CPU (new light/material features off)"
+            "Z-Picker: GPU renderer unavailable (%s), using CPU (new light/material features off)"
             % exc
         )
         self.gpu, self.gpu_failed = None, True
@@ -562,16 +593,18 @@ class RenderView(QOpenGLWidget):
                 shown = False
                 if self._gi_active():
                     try:
-                        if self.gpu.samples < GI_SAMPLES and not self._grabbing:
+                        target = self._gi_target()
+                        self.gpu.gi_fit(w, h)
+                        if self.gpu.samples < target and not self._grabbing:
                             self.gpu.gi_step(self.scene[0], self.scene[1], w, h, GI_SPP)
-                            if self.gpu.samples < GI_SAMPLES:
+                            if self.gpu.samples < target:
                                 QTimer.singleShot(0, self.update)  # keep refining
                         if self.gpu.samples > 0:
                             self.gpu.gi_show(self.scene[0], x, y, w, h)
                             shown = True
                     except Exception as exc:  # GI only: keep the fast renderer working
                         print(
-                            "Chroma Sphere: global illumination failed (%s), turned off"
+                            "Z-Picker: global illumination failed (%s), turned off"
                             % exc
                         )
                         self.gpu.pt_prog = None
@@ -590,12 +623,12 @@ class RenderView(QOpenGLWidget):
         if not self._grabbing:
             self._paint_markers(p)
             if (
-                self._gi_active() and self.gpu.samples < GI_SAMPLES
+                self._gi_active() and self.gpu.samples < self._gi_target()
             ):  # refinement progress
                 p.setPen(QColor(255, 255, 255, 150))
                 p.drawText(
                     QPointF(r.right() - 120, r.bottom() - 8),
-                    "GI %d / %d" % (self.gpu.samples, GI_SAMPLES),
+                    "GI %d / %d" % (self.gpu.samples, self._gi_target()),
                 )
         p.end()
 
@@ -786,7 +819,10 @@ class ParamSlider(QWidget):
 
     def __init__(self, key, title, fmt):
         super().__init__()
-        self.key, self.fmt = key, fmt  # fmt: "pct", "num", "int", "deg" or "shadow"
+        self.key, self.fmt = (
+            key,
+            fmt,
+        )  # fmt: "pct", "num", "num2", "int", "deg", "angle" or "shadow"
         self.lo, self.hi = renderer.RANGES[key]
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 2, 0, 2)
@@ -816,6 +852,10 @@ class ParamSlider(QWidget):
             text = "%d%%" % round(val / self.hi * 100)
         elif self.fmt == "deg":
             text = "%d°" % round(val)
+        elif self.fmt == "num2":
+            text = "%.2f" % val
+        elif self.fmt == "angle":
+            text = "%.1f°" % val
         elif self.fmt == "int":
             text = "%d" % round(val)
         elif self.fmt == "shadow":
@@ -889,10 +929,10 @@ def popup(title, parent, reset=None):
 
 
 # ---------------------------------------------------------------- docker
-class ChromaSphereDocker(DockWidget):
+class ZPickerDocker(DockWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Chroma Sphere")
+        self.setWindowTitle("Z-Picker")
         root = QWidget()
         root.setObjectName("root")
         root.setStyleSheet(STYLE)
@@ -903,7 +943,7 @@ class ChromaSphereDocker(DockWidget):
         if renderer is None:
             lay.addWidget(
                 QLabel(
-                    "Chroma Sphere needs numpy, which this Krita build lacks:\n%s"
+                    "Z-Picker needs numpy, which this Krita build lacks:\n%s"
                     % _IMPORT_ERROR
                 )
             )
@@ -913,7 +953,7 @@ class ChromaSphereDocker(DockWidget):
         self.params = dict(renderer.DEFAULTS)
         self.base = BASE_DEFAULT
         self.active, self.time_t, self.mode_name = 0, 0.2, "HSB"
-        self.ui = {"time_bar": True, "icons": True, "light": 1}
+        self.ui = {"time_bar": True, "icons": True, "light": 1, "channels": True}
         self._hue = 0.0
         self._busy = False
         self._fast = False
@@ -930,9 +970,12 @@ class ChromaSphereDocker(DockWidget):
         self.btn_mat = tool_button("material", "Material")
         self.btn_time = tool_button("time", "Time of day bar")
         self.btn_flat = tool_button("albedo", "Albedo view (unlit flat colour)")
+        self.btn_channels = tool_button(
+            "channels", "Show the colour sliders (HSB / RGB / LAB / CMYK / Hue Cube)"
+        )
         self.btn_lights = tool_button("bulb", "Lights")
         self.btn_shape = tool_button("globe", "Select shape")
-        for b in (self.btn_mat, self.btn_time, self.btn_flat):
+        for b in (self.btn_mat, self.btn_time, self.btn_flat, self.btn_channels):
             bl.addWidget(b)
         bl.addStretch(1)
         for b in (self.btn_lights, self.btn_shape):
@@ -1023,6 +1066,8 @@ class ChromaSphereDocker(DockWidget):
         lay.addWidget(self.footer)
         self.chan_widgets = []
         self._rebuild_channels()
+        self.btn_channels.clicked.connect(self._toggle_channels)
+        self._show_channels(self.ui["channels"])
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -1067,10 +1112,66 @@ class ChromaSphereDocker(DockWidget):
         row.addWidget(label, 1)
         row.addWidget(self.gi_sw)
         pl.addLayout(row)
+        for key, title, fmt in GI_SLIDERS:
+            ps = ParamSlider(key, title, fmt)
+            ps.changed.connect(lambda k, v: self._set_param(k, v, fast=True))
+            self.param_sliders[key] = ps
+            pl.addWidget(ps)
+        row = QHBoxLayout()
+        label = QLabel("TONE MAPPING")
+        label.setObjectName("head")
+        self.tone_box = QComboBox()
+        for name in renderer.TONEMAPS:
+            self.tone_box.addItem(TONEMAP_LABELS[name], name)
+        self.tone_box.setToolTip(
+            "How bright light is fitted to the screen. AgX and ACES are filmic: highlights fade\n"
+            "to white smoothly and very bright colours don't shift hue."
+        )
+        self.tone_box.currentIndexChanged.connect(
+            lambda i: self._set_param("tonemap", self.tone_box.itemData(i))
+        )
+        row.addWidget(label, 1)
+        row.addWidget(self.tone_box)
+        pl.addLayout(row)
+        row = QHBoxLayout()
+        label = QLabel("HDRI")
+        label.setObjectName("head")
+        self.hdri_label = QLabel()
+        self.hdri_label.setObjectName("caption")
+        load = QPushButton("Load…")
+        load.setToolTip(
+            "Light the scene with an environment image (Radiance .hdr, equirectangular):\n"
+            "it replaces the sky colours in the background, ambient light and reflections."
+        )
+        load.clicked.connect(self._load_hdri)
+        clear = QPushButton("✕")
+        clear.setFixedWidth(26)
+        clear.setToolTip("Back to the sky colours")
+        clear.clicked.connect(lambda: self._set_param("hdri", ""))
+        row.addWidget(label)
+        row.addWidget(self.hdri_label, 1)
+        row.addWidget(load)
+        row.addWidget(clear)
+        pl.addLayout(row)
+        for key, title, fmt in ENV_SLIDERS:
+            ps = ParamSlider(key, title, fmt)
+            ps.changed.connect(lambda k, v: self._set_param(k, v, fast=True))
+            self.param_sliders[key] = ps
+            pl.addWidget(ps)
         self._register_overlay(self.mat_popup, "left")
 
+    def _load_hdri(self):
+        start = os.path.dirname(self.params["hdri"]) if self.params["hdri"] else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load HDRI", start, "Radiance HDR (*.hdr *.pic);;All files (*)"
+        )
+        if path:
+            self._set_param("hdri", path)
+
     def _reset_material(self):
-        for key, _t, _f in MATERIAL:
+        for key, _t, _f in MATERIAL + GI_SLIDERS + ENV_SLIDERS:
+            self.params[key] = renderer.DEFAULTS[key]
+        for key in ("tonemap", "hdri"):
             self.params[key] = renderer.DEFAULTS[key]
         self._sync_ui()
         self._schedule(False)
@@ -1150,10 +1251,34 @@ class ChromaSphereDocker(DockWidget):
         self.shape_popup, pl = popup("SELECT SHAPE", self.view)
         self.shape_btns = {}
         for s in renderer.SHAPES:
-            b = QPushButton(s.capitalize())
+            b = QPushButton(shape_label(s))
             b.clicked.connect(lambda _=False, s=s: self._set_shape(s))
             self.shape_btns[s] = b
             pl.addWidget(b)
+        row = QHBoxLayout()
+        label = QLabel("FLAT FACES")
+        label.setObjectName("head")
+        self.faceted_sw = QCheckBox()
+        self.faceted_sw.setToolTip(
+            "Shade the shapes with flat faces (low-poly look) instead of smoothly.\n"
+            "Models use their own triangles; the other shapes use the Facets count."
+        )
+        self.faceted_sw.toggled.connect(lambda on: self._set_param("faceted", bool(on)))
+        row.addWidget(label, 1)
+        row.addWidget(self.faceted_sw)
+        pl.addLayout(row)
+        ps = ParamSlider("facets", "FACETS", "int")
+        ps.setToolTip(
+            "How many flat faces go around the built-in shapes (with Flat faces on)"
+        )
+        ps.changed.connect(lambda k, v: self._set_param(k, v, fast=True))
+        self.param_sliders["facets"] = ps
+        pl.addWidget(ps)
+        ps = ParamSlider("rotation", "ROTATION", "deg")
+        ps.setToolTip("Turn the shapes about the vertical axis")
+        ps.changed.connect(lambda k, v: self._set_param(k, v, fast=True))
+        self.param_sliders["rotation"] = ps
+        pl.addWidget(ps)
         self._register_overlay(self.shape_popup, "right")
 
     def _build_time_bar(self):
@@ -1188,6 +1313,16 @@ class ChromaSphereDocker(DockWidget):
         self.time_bar.setVisible(bool(on))
         self.view.layout_overlays()
         self._save_state()
+
+    def _toggle_channels(self, on):
+        self.ui["channels"] = bool(on)
+        self._show_channels(bool(on))
+        self._save_state()
+
+    def _show_channels(self, on):
+        """Show/hide the colour model picker, its sliders and the footer (swatches and hex stay)."""
+        for widget in (self.mode, self.stack, self.footer):
+            widget.setVisible(on)
 
     def _on_icons(self, on):
         if not self._busy:
@@ -1250,11 +1385,18 @@ class ChromaSphereDocker(DockWidget):
         self._sync_lights()
         self.aa_sw.setChecked(bool(self.params["aa"]))
         self.gi_sw.setChecked(bool(self.params["gi"]))
+        self.faceted_sw.setChecked(bool(self.params["faceted"]))
+        tone = self.tone_box.findData(self.params["tonemap"])
+        self.tone_box.setCurrentIndex(max(tone, 0))
+        self.btn_channels.setChecked(self.ui["channels"])
+        name = os.path.basename(self.params["hdri"])
+        self.hdri_label.setText(name or "sky colours")
+        self.hdri_label.setToolTip(self.params["hdri"])
         self.time_slider.setValue(self.time_t)
         self.icons_sw.setChecked(self.ui["icons"])
         self.btn_flat.setChecked(bool(self.params["flat"]))
         for s, b in self.shape_btns.items():
-            b.setText(("● " if s == self.params["shape"] else "   ") + s.capitalize())
+            b.setText(("● " if s == self.params["shape"] else "   ") + shape_label(s))
         for i, b in enumerate(self.sw_btns):
             ring = "3px solid #ffffff" if i == self.active else "2px solid #111111"
             b.setStyleSheet(
