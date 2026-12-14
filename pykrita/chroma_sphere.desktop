@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=Krita/PythonPlugin
+X-KDE-Library=chroma_sphere
+X-Python-2-Compatible=false
+Name=Chroma Sphere
+Comment=Pick colours on a lit 3D shape with adjustable light, time of day and shading.
