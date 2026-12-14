@@ -3,7 +3,7 @@
 Runs outside Krita (it needs open3d and trimesh, which Krita's Python lacks):
 
     uvx --python 3.12 --with open3d --with trimesh python tools/bake_mesh_sdf.py \\
-        model.glb pykrita/chroma_sphere/meshes/<name>.npz --yaw 180
+        model.glb pykrita/z_picker/meshes/<name>.npz --yaw 180
 
 The mesh is fitted like the built-in shapes: its longest side spans 2 units, centred on x/z, and
 its lowest point at y = -1 (the ground). --yaw turns it about the vertical axis so its front faces
@@ -26,9 +26,8 @@ MARGIN = 0.06  # empty space around the shape inside the grid, so the surface ne
 
 
 def load_mesh(path, yaw):
-    mesh = trimesh.load(
-        path, force="scene"
-    ).to_geometry()  # every part, transforms applied
+    # every part, transforms applied
+    mesh = trimesh.load(path, force="scene").to_geometry()
     v = np.asarray(mesh.vertices, np.float64)
     lo, hi = v.min(0), v.max(0)
     v = (v - (lo + hi) / 2) * (2.0 / (hi - lo).max())
@@ -43,9 +42,8 @@ def bake(verts, faces, n, samples):
     scene = o3d.t.geometry.RaycastingScene()
     scene.add_triangles(o3d.core.Tensor(verts), o3d.core.Tensor(faces))
     half = float(np.abs(verts).max()) + MARGIN
-    axis = (-half + (np.arange(n) + 0.5) * (2 * half / n)).astype(
-        np.float32
-    )  # voxel centres
+    # voxel centres
+    axis = (-half + (np.arange(n) + 0.5) * (2 * half / n)).astype(np.float32)
     y, x = np.meshgrid(axis, axis, indexing="ij")
     sdf = np.empty((n, n, n), np.float16)
     normals = np.empty((n, n, n, 3), np.int8)
@@ -82,9 +80,8 @@ def main():
         help="rays per point for the inside test (odd)",
     )
     args = ap.parse_args()
-    verts, faces = load_mesh(
-        args.mesh, args.yaw
-    )  # the full trimesh scene is freed here
+    # the full trimesh scene is freed here
+    verts, faces = load_mesh(args.mesh, args.yaw)
     sdf, normals, half = bake(verts, faces, args.res, args.samples)
     np.savez_compressed(args.out, sdf=sdf, normals=normals, half=np.float32(half))
     inside = (sdf < 0).mean() * 100

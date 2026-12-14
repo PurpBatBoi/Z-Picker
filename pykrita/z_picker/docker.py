@@ -1,0 +1,1611 @@
+import json
+import math
+import os
+
+from krita import DockWidget, Krita
+
+try:
+    from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+    from PyQt5.QtGui import (
+        QColor,
+        QIcon,
+        QLinearGradient,
+        QPainter,
+        QPen,
+        QPixmap,
+        QTextOption,
+    )
+    from PyQt5.QtWidgets import QOpenGLWidget
+    from PyQt5.QtWidgets import (
+        QCheckBox,
+        QColorDialog,
+        QFileDialog,
+        QComboBox,
+        QDoubleSpinBox,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QPushButton,
+        QScrollArea,
+        QSizePolicy,
+        QSlider,
+        QStackedWidget,
+        QVBoxLayout,
+        QWidget,
+    )
+except ImportError:  # Krita 6
+    from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
+    from PyQt6.QtGui import (
+        QColor,
+        QIcon,
+        QLinearGradient,
+        QPainter,
+        QPen,
+        QPixmap,
+        QTextOption,
+    )
+    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    from PyQt6.QtWidgets import (
+        QCheckBox,
+        QColorDialog,
+        QFileDialog,
+        QComboBox,
+        QDoubleSpinBox,
+        QFrame,
+        QHBoxLayout,
+        QLabel,
+        QLineEdit,
+        QPushButton,
+        QScrollArea,
+        QSizePolicy,
+        QSlider,
+        QStackedWidget,
+        QVBoxLayout,
+        QWidget,
+    )
+
+from . import scene
+from .colorspace import MODELS
+
+PRESETS_PATH = os.path.join(os.path.dirname(__file__), "presets.json")
+SETTINGS_GROUP, SETTINGS_KEY = "z_picker", "state"
+# Where versions named "Chroma Sphere" kept their state: read once if there is no state yet.
+LEGACY_SETTINGS = ("chroma_sphere", "state2")
+ASPECT = 520 / 410  # preview width / height
+GI_SPP, GI_SETTLE_MS = 2, 200  # global illumination: samples per frame, idle delay (ms)
+ACCENT = "#35a7ff"
+BASE_DEFAULT = "#8b6fd0"
+
+# (key in params or "base", header label, footer mode label)
+SLOTS = (
+    ("base", "SPHERE COLOR", "BASE MODE"),
+    ("sky_top", "SKY TOP COLOR", "SKY MODE"),
+    ("sky_horizon", "SKY HORIZON COLOR", "HORIZON MODE"),
+    ("ground", "GROUND PLANE COLOR", "GROUND MODE"),
+)
+MATERIAL = (  # (key, label, readout format)
+    ("fog", "DEPTH FOG", "pct"),
+    ("reflect", "REFLECTIVITY", "pct"),
+    ("toon", "TOON SHADING (CEL)", "pct"),
+    ("toon_bands", "TOON BANDS", "int"),
+    ("specular", "SPECULAR", "pct"),
+    ("roughness", "ROUGHNESS", "pct"),
+    ("metallic", "METALLIC", "pct"),
+    ("glass", "GLASS", "pct"),
+    ("ior", "GLASS IOR", "num2"),
+    ("glass_density", "GLASS COLOUR DEPTH", "num"),
+    ("ambient", "AMBIENT LIGHT", "pct"),
+    ("ao", "AMBIENT OCCLUSION", "num"),
+    ("wrap", "SOFT WRAP", "pct"),
+    ("sss", "SUBSURFACE", "pct"),
+    ("sss_radius", "SUBSURFACE RADIUS", "num2"),
+    ("emission", "EMISSION", "num"),
+    ("ground_reflect", "GROUND REFLECTIVITY", "pct"),
+    ("ground_rough", "GROUND ROUGHNESS", "pct"),
+    ("exposure", "EXPOSURE", "num"),
+)
+GI_SLIDERS = (  # shown under the global illumination switch; only the path tracer uses them
+    ("gi_samples", "GI SAMPLES", "int"),
+    ("gi_bounces", "GI BOUNCES", "int"),
+    ("gi_clamp", "FIREFLY CLAMP", "num"),
+    ("gi_denoise", "DENOISE", "pct"),
+    ("dof_aperture", "DEPTH OF FIELD (GI)", "pct"),
+    ("dof_focus", "FOCUS DISTANCE (GI)", "num"),
+)
+ENV_SLIDERS = (  # shown with the HDRI loader
+    ("hdri_strength", "HDRI STRENGTH", "num"),
+    ("hdri_rotation", "HDRI ROTATION", "deg"),
+)
+TONEMAP_LABELS = {"soft": "Soft roll-off", "agx": "AgX", "aces": "ACES"}
+LIGHT_SLIDERS = (  # (field, label, readout format)
+    ("power", "POWER", "num"),
+    ("az", "AROUND", "deg"),
+    ("el", "HEIGHT", "deg"),
+    ("shadow", "SHADOW SHARPNESS", "shadow"),
+    ("size", "LIGHT SIZE (GI)", "angle"),
+    ("spec", "SPECULAR", "pct"),
+    ("rim", "RIM / EDGE", "pct"),
+)
+
+STYLE = """
+QWidget#root { background:#262626; }
+QWidget { color:#cfcfcf; }
+QLabel#caption { color:#8a8a8a; font-size:10px; letter-spacing:1px; }
+QLabel#mode { color:#6e6e6e; font-size:10px; letter-spacing:1px; }
+QFrame#bar { background:#1d1d1f; border-bottom:1px solid #111; }
+QFrame#popup { background:rgba(34,36,40,238); border:1px solid #4a4a4a; border-radius:6px; }
+QScrollArea#popupScroll, QScrollArea#popupScroll > QWidget, QWidget#popupBody { background:transparent; }
+QScrollBar:vertical { background:transparent; width:8px; }
+QScrollBar::handle:vertical { background:#555; border-radius:4px; min-height:20px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
+QFrame#popup QLabel#head { color:#8a8a8a; font-size:10px; letter-spacing:1px; }
+QFrame#timebar { background:rgba(20,28,20,170); border-radius:8px; }
+QToolButton, QPushButton { background:#2f2f31; border:1px solid #3c3c3e; border-radius:4px; padding:3px 8px; }
+QPushButton:hover, QToolButton:hover { background:#3a3a3d; }
+QPushButton#flat, QToolButton#flat { background:transparent; border:none; }
+QPushButton#flat:checked, QToolButton#flat:checked { background:#2a3a4c; border-radius:4px; }
+QLineEdit, QComboBox, QDoubleSpinBox { background:#1d1d1f; border:1px solid #3c3c3e; border-radius:3px; padding:2px 4px; }
+QCheckBox::indicator { width:30px; height:16px; border-radius:8px; background:#555; }
+QCheckBox::indicator:checked { background:%(accent)s; }
+QSlider::groove:horizontal { height:4px; background:#444; border-radius:2px; }
+QSlider::sub-page:horizontal { background:%(accent)s; border-radius:2px; }
+QSlider::handle:horizontal { width:12px; height:12px; margin:-5px 0; border-radius:6px; background:#eee; }
+""" % {"accent": ACCENT}
+
+
+# ---------------------------------------------------------------- helpers
+def hex_lerp(a, b, f):
+    ca = [int(a[i : i + 2], 16) for i in (1, 3, 5)]
+    cb = [int(b[i : i + 2], 16) for i in (1, 3, 5)]
+    return "#%02x%02x%02x" % tuple(round(x + (y - x) * f) for x, y in zip(ca, cb))
+
+
+def load_times():
+    with open(PRESETS_PATH) as fh:
+        return json.load(fh)["times"]
+
+
+def time_params(times, t):
+    """Interpolate the keyframes at t in 0..1 -> scene params (only keys the scene knows)."""
+    pos = min(max(t, 0.0), 1.0) * (len(times) - 1)
+    i = min(int(pos), len(times) - 2)
+    f = pos - i
+    a, b = times[i], times[i + 1]
+    out = {}
+    for key, va in a.items():
+        if key not in scene.DEFAULTS:
+            continue
+        vb = b.get(key, va)
+        out[key] = hex_lerp(va, vb, f) if isinstance(va, str) else va + (vb - va) * f
+    return out
+
+
+def shape_label(shape):
+    return scene.SHAPE_LABELS.get(shape, shape.capitalize())
+
+
+MARKER_X = 0.88
+
+
+def light_marker(az, el):
+    """Light direction -> (x, y, behind) for its on-preview marker. x follows the light's left/right
+    component, y its height; `behind` marks lights from behind the subject (drawn hollow).
+    """
+    return (
+        math.sin(math.radians(az)) * MARKER_X,
+        el_to_y(el),
+        math.cos(math.radians(az)) > 1e-6,
+    )
+
+
+def marker_to_az(x, behind):
+    """Inverse of light_marker's x, keeping the light in the same (front/behind) hemisphere."""
+    a = math.degrees(math.asin(min(max(x / MARKER_X, -1.0), 1.0)))
+    az = a if behind else 180 - a
+    return (az + 180) % 360 - 180
+
+
+def make_icon(kind):
+    icon = QIcon()
+    for color, state in (("#a8a8a8", QIcon.State.Off), (ACCENT, QIcon.State.On)):
+        pm = QPixmap(22, 22)
+        pm.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color), 1.6)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if kind == "material":  # vertical sliders
+            for x, y in ((5, 8), (11, 14), (17, 6)):
+                p.drawLine(x, 3, x, 19)
+                p.setBrush(QColor(color))
+                p.drawEllipse(QPointF(x, y), 2.3, 2.3)
+        elif kind == "time":  # horizontal sliders
+            for y, x in ((6, 14), (11, 7), (16, 12)):
+                p.drawLine(3, y, 19, y)
+                p.setBrush(QColor(color))
+                p.drawEllipse(QPointF(x, y), 2.3, 2.3)
+        elif kind == "albedo":  # half-filled disc
+            p.drawEllipse(QPointF(11, 11), 7.5, 7.5)
+            p.setBrush(QColor(color))
+            p.drawChord(QRectF(3.5, 3.5, 15, 15), 90 * 16, 180 * 16)
+        elif kind == "bulb":
+            p.drawEllipse(QPointF(11, 9), 5.5, 5.5)
+            p.drawLine(8, 16, 14, 16)
+            p.drawLine(9, 19, 13, 19)
+        elif kind == "channels":  # colour channel rows: swatch + slider
+            for y in (6, 11, 16):
+                p.drawLine(9, y, 19, y)
+                p.fillRect(QRectF(2.5, y - 2, 4, 4), QColor(color))
+        elif kind == "globe":
+            p.drawEllipse(QPointF(11, 11), 7.5, 7.5)
+            p.drawEllipse(QPointF(11, 11), 3.2, 7.5)
+            p.drawLine(3, 11, 19, 11)
+        p.end()
+        icon.addPixmap(pm, QIcon.Mode.Normal, state)
+    return icon
+
+
+def tool_button(kind, tip):
+    b = QPushButton()
+    b.setObjectName("flat")
+    b.setIcon(make_icon(kind))
+    b.setCheckable(True)
+    b.setToolTip(tip)
+    b.setFixedSize(30, 28)
+    return b
+
+
+# ---------------------------------------------------------------- widgets
+class GradientSlider(QWidget):
+    """Horizontal 0..1 slider whose groove shows a gradient supplied by `stops()`."""
+
+    valueChanged = pyqtSignal(float)
+
+    def __init__(self, stops, parent=None):
+        super().__init__(parent)
+        self._stops, self.value = stops, 0.0
+        self.setFixedHeight(18)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+    def setValue(self, v):
+        self.value = min(max(v, 0.0), 1.0)
+        self.update()
+
+    def _from_x(self, x):
+        self.setValue((x - 8) / max(self.width() - 16, 1))
+        self.valueChanged.emit(self.value)
+
+    def mousePressEvent(self, e):
+        self._from_x(e.pos().x())
+
+    def mouseMoveEvent(self, e):
+        self._from_x(e.pos().x())
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        groove = QRectF(8, 5, self.width() - 16, 8)
+        grad = QLinearGradient(groove.left(), 0, groove.right(), 0)
+        stops = self._stops()
+        for i, c in enumerate(stops):
+            grad.setColorAt(i / max(len(stops) - 1, 1), c)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(grad)
+        p.drawRoundedRect(groove, 4, 4)
+        x = groove.left() + self.value * groove.width()
+        p.setPen(QPen(QColor(60, 60, 60), 1.5))
+        p.setBrush(QColor(240, 240, 240))
+        p.drawEllipse(QPointF(x, 9), 7, 7)
+
+
+class HueCube(QWidget):
+    """Saturation/brightness square + vertical hue strip."""
+
+    changed = pyqtSignal(float, float, float)  # h, s, v in 0..1
+
+    STRIP = 22
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.h = self.s = self.v = 0.0
+        self.setMinimumHeight(130)
+        self._drag = None
+
+    def set_hsv(self, h, s, v):
+        self.h, self.s, self.v = h, s, v
+        self.update()
+
+    def _square(self):
+        return QRectF(0, 0, self.width() - self.STRIP - 8, self.height())
+
+    def _strip(self):
+        return QRectF(self.width() - self.STRIP, 0, self.STRIP, self.height())
+
+    def _apply(self, pt):
+        if self._drag == "sv":
+            r = self._square()
+            self.s = min(max((pt.x() - r.left()) / r.width(), 0), 1)
+            self.v = 1 - min(max((pt.y() - r.top()) / r.height(), 0), 1)
+        else:
+            r = self._strip()
+            self.h = min(max((pt.y() - r.top()) / r.height(), 0), 0.9999)
+        self.changed.emit(self.h, self.s, self.v)
+        self.update()
+
+    def mousePressEvent(self, e):
+        pt = QPointF(e.pos())
+        self._drag = (
+            "sv"
+            if self._square().contains(pt)
+            else "h" if self._strip().contains(pt) else None
+        )
+        if self._drag:
+            self._apply(pt)
+
+    def mouseMoveEvent(self, e):
+        if self._drag:
+            self._apply(QPointF(e.pos()))
+
+    def mouseReleaseEvent(self, _):
+        self._drag = None
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        sq, st = self._square(), self._strip()
+        g = QLinearGradient(sq.left(), 0, sq.right(), 0)
+        g.setColorAt(0, QColor(255, 255, 255))
+        g.setColorAt(1, QColor.fromHsvF(self.h, 1, 1))
+        p.fillRect(sq, g)
+        g = QLinearGradient(0, sq.top(), 0, sq.bottom())
+        g.setColorAt(0, QColor(0, 0, 0, 0))
+        g.setColorAt(1, QColor(0, 0, 0, 255))
+        p.fillRect(sq, g)
+        g = QLinearGradient(0, st.top(), 0, st.bottom())
+        for i in range(7):
+            g.setColorAt(i / 6, QColor.fromHsvF(min(i / 6, 0.9999), 1, 1))
+        p.fillRect(st, g)
+        p.setPen(QPen(QColor(255, 255, 255), 2))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(
+            QPointF(
+                sq.left() + self.s * sq.width(), sq.top() + (1 - self.v) * sq.height()
+            ),
+            5,
+            5,
+        )
+        y = st.top() + self.h * st.height()
+        p.drawRect(QRectF(st.left() - 1, y - 2, st.width() + 2, 4))
+
+
+class TimeLabels(QWidget):
+    """Keyframe names aligned with the time slider; click one to jump there."""
+
+    picked = pyqtSignal(float)
+
+    def __init__(self, times, parent=None):
+        super().__init__(parent)
+        self.times = times
+        self.setFixedHeight(16)
+
+    def _x(self, i):
+        return 8 + i / max(len(self.times) - 1, 1) * (self.width() - 16)
+
+    def mousePressEvent(self, e):
+        i = min(range(len(self.times)), key=lambda k: abs(self._x(k) - e.pos().x()))
+        self.picked.emit(i / max(len(self.times) - 1, 1))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        f = p.font()
+        f.setPointSizeF(max(f.pointSizeF() - 1.5, 6))
+        p.setFont(f)
+        fm = p.fontMetrics()
+        for i, k in enumerate(self.times):
+            name = k["name"]
+            x = min(
+                max(self._x(i) - fm.horizontalAdvance(name) / 2, 0),
+                self.width() - fm.horizontalAdvance(name),
+            )
+            p.setPen(QColor(k.get("tint", "#cccccc")))
+            p.drawText(QPointF(x, 12), name)
+
+
+TRACK_TOP, TRACK_BOTTOM = 0.85, -0.85
+
+
+def el_to_y(el):
+    """Light height (-90..90 deg) -> marker y in view NDC."""
+    return TRACK_BOTTOM + (min(max(el, -90), 90) + 90) / 180 * (
+        TRACK_TOP - TRACK_BOTTOM
+    )
+
+
+def y_to_el(y):
+    return min(
+        max(-90 + (y - TRACK_BOTTOM) / (TRACK_TOP - TRACK_BOTTOM) * 180, -90), 90
+    )
+
+
+class RenderView(QOpenGLWidget):
+    """The preview: the GPU scene (drawn in this widget's own GL context, so Qt handles all context
+    switching alongside Krita's canvas), light markers and overlay panels. If the GPU path can't start,
+    it shows the error instead.
+
+    Markers are (id, x, y, colour, enabled, behind) in NDC, one per light. Drag a marker up/down for the
+    light's height and sideways to swing it around the subject. Clicking elsewhere picks the lit colour.
+    """
+
+    markerPressed = pyqtSignal(int)
+    markerDragged = pyqtSignal(int, float, float)  # light id, new NDC x, y
+    released = pyqtSignal()
+    picked = pyqtSignal(QColor)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.markers, self.selected = [], None
+        self.scene = None  # (params, albedo hex) for the GPU path
+        self._settled = (
+            False  # True once nothing has changed for GI_SETTLE_MS: start/continue GI
+        )
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self._on_settled)
+        self.gpu, self.gpu_error = None, None
+        self._grabbing = (
+            False  # True while grabbing pixels for the colour picker (no markers)
+        )
+        self._drag = self._hover = None
+        self.overlays = []  # (widget, anchor)
+        self.setMouseTracking(True)
+        self.setMinimumHeight(180)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def _rect(self):
+        w = min(self.width(), self.height() * ASPECT)
+        h = w / ASPECT
+        return QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+
+    def _pt(self, x, y):
+        r = self._rect()
+        return QPointF(
+            r.center().x() + x * r.width() / 2, r.center().y() - y * r.height() / 2
+        )
+
+    def _ndc_y(self, py):
+        r = self._rect()
+        return (r.center().y() - py) / (r.height() / 2)
+
+    def layout_overlays(self):
+        r = self._rect()
+        for w, anchor in self.overlays:
+            if not w.isVisible():
+                continue
+            if isinstance(w, Popup):
+                w.fit(int(r.height() - 16))
+            else:
+                w.adjustSize()
+            if anchor == "left":
+                w.move(int(r.left() + 8), int(r.top() + 8))
+            elif anchor == "right":
+                w.move(int(r.right() - 8 - w.width()), int(r.top() + 8))
+            else:  # bottom, full width
+                w.setFixedWidth(int(r.width() - 20))
+                w.move(int(r.left() + 10), int(r.bottom() - 10 - w.sizeHint().height()))
+            w.raise_()
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)  # QOpenGLWidget resizes its framebuffer here
+        self.layout_overlays()
+
+    def set_scene(self, params, albedo):
+        """New scene to show. Global illumination restarts once the scene stops changing."""
+        self.scene = (params, albedo)
+        self._settled = False
+        self._settle.start(GI_SETTLE_MS)
+        if self.gpu is not None:
+            self.gpu.gi_reset()
+        self.update()
+
+    def _on_settled(self):
+        self._settled = True
+        self.update()
+
+    def _gi_active(self):
+        """Path trace now? Only for realistic shading (toon and albedo view keep the fast renderer)."""
+        if (
+            self.gpu is None
+            or self.gpu.pt_prog is None
+            or self.scene is None
+            or self._drag
+        ):
+            return False
+        p = self.scene[0]
+        return (
+            bool(p.get("gi"))
+            and not p.get("flat")
+            and p.get("toon", 0) <= 0
+            and self._settled
+        )
+
+    def _gi_target(self):
+        return int(round(self.scene[0]["gi_samples"]))
+
+    # ---- OpenGL lifecycle (Qt makes our context current around these calls)
+    def initializeGL(self):
+        ctx = self.context()
+        # e.g. when the docker is floated/re-docked
+        ctx.aboutToBeDestroyed.connect(self._release_gl)
+        try:
+            from .gpu import GpuScene
+
+            self.gpu = GpuScene(ctx)
+            self.gpu_error = None
+        except Exception as exc:  # no usable GL (or a PyQt6 build): show why
+            self._gpu_error(exc)
+
+    def _release_gl(self):
+        if self.gpu is not None:
+            self.makeCurrent()
+            self.gpu.destroy()
+            self.gpu = None
+            self.doneCurrent()
+
+    def _gpu_error(self, exc):
+        """The preview can't be drawn: free what the GPU path holds and show `exc` instead."""
+        print("Z-Picker: preview unavailable (%s)" % exc)
+        if self.gpu is not None:
+            self.gpu.destroy()  # called with our context current (initializeGL / paintGL)
+        self.gpu, self.gpu_error = None, str(exc)
+
+    def paintGL(self):
+        r = self._rect()
+        if self.gpu is not None:
+            self.gpu.clear(0.149, 0.149, 0.149)
+            if self.scene is not None:
+                dpr = self.devicePixelRatioF()
+                x, w, h = (
+                    round(r.left() * dpr),
+                    round(r.width() * dpr),
+                    round(r.height() * dpr),
+                )
+                # GL counts from the bottom
+                y = round(self.height() * dpr) - round(r.bottom() * dpr)
+                shown = False
+                if self._gi_active():
+                    try:
+                        target = self._gi_target()
+                        self.gpu.gi_fit(w, h)
+                        if self.gpu.samples < target and not self._grabbing:
+                            self.gpu.gi_step(self.scene[0], self.scene[1], w, h, GI_SPP)
+                            if self.gpu.samples < target:
+                                QTimer.singleShot(0, self.update)  # keep refining
+                        if self.gpu.samples > 0:
+                            self.gpu.gi_show(self.scene[0], x, y, w, h)
+                            shown = True
+                    except Exception as exc:  # GI only: keep the fast renderer working
+                        print(
+                            "Z-Picker: global illumination failed (%s), turned off"
+                            % exc
+                        )
+                        self.gpu.pt_prog = None
+                if not shown:
+                    try:
+                        self.gpu.draw(self.scene[0], self.scene[1], x, y, w, h)
+                    except Exception as exc:
+                        self._gpu_error(exc)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.gpu is None:
+            p.fillRect(self.rect(), QColor(38, 38, 38))
+            p.setPen(QColor(220, 220, 220))
+            option = QTextOption(Qt.AlignmentFlag.AlignCenter)
+            option.setWrapMode(QTextOption.WrapMode.WordWrap)
+            p.drawText(
+                r.adjusted(12, 12, -12, -12),
+                "The preview needs OpenGL 3.3.\n\n%s" % (self.gpu_error or ""),
+                option,
+            )
+        if not self._grabbing and self.gpu is not None:  # no markers over an error
+            self._paint_markers(p)
+            # refinement progress
+            if self._gi_active() and self.gpu.samples < self._gi_target():
+                p.setPen(QColor(255, 255, 255, 150))
+                p.drawText(
+                    QPointF(r.right() - 120, r.bottom() - 8),
+                    "GI %d / %d" % (self.gpu.samples, self._gi_target()),
+                )
+        p.end()
+
+    def _paint_markers(self, p):
+        active = self._drag or self._hover
+        for lid, x, y, color, on, behind in self.markers:
+            if lid == active:  # faint vertical track for the light being handled
+                p.setPen(QPen(QColor(255, 255, 255, 70), 1))
+                p.drawLine(self._pt(x, TRACK_BOTTOM), self._pt(x, TRACK_TOP))
+        for lid, x, y, color, on, behind in self.markers:
+            c = self._pt(x, y)
+            col = QColor(color)
+            col.setAlpha(235 if on else 70)
+            if lid == active or lid == self.selected:
+                p.setPen(QPen(QColor(255, 255, 255, 230 if lid == active else 110), 2))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(c, 18, 18)
+            p.setPen(QPen(col, 2))
+            # hollow = light from behind
+            p.setBrush(Qt.BrushStyle.NoBrush if behind else col)
+            p.drawEllipse(c, 5, 5)
+            for k in range(8):
+                a = k * math.pi / 4
+                p.drawLine(
+                    QPointF(c.x() + math.cos(a) * 8, c.y() + math.sin(a) * 8),
+                    QPointF(c.x() + math.cos(a) * 12, c.y() + math.sin(a) * 12),
+                )
+            p.setPen(QColor(255, 255, 255, 220 if on else 90))
+            p.drawText(QPointF(c.x() + 11, c.y() + 15), str(lid))
+
+    def _marker_at(self, pt):
+        for lid, x, y, _c, _on, _b in reversed(self.markers):
+            c = self._pt(x, y)
+            if math.hypot(pt.x() - c.x(), pt.y() - c.y()) < 20:
+                return lid
+        return None
+
+    def mousePressEvent(self, e):
+        pt = QPointF(e.pos())
+        self._drag = self._marker_at(pt)
+        if self._drag:
+            self.markerPressed.emit(self._drag)
+            self.update()
+            return
+        r = self._rect()
+        if not r.contains(pt):
+            return
+        if self.gpu is not None:
+            self._grabbing = True
+            try:
+                # re-renders without markers, in device pixels
+                img = self.grabFramebuffer()
+            finally:
+                self._grabbing = False
+            k = img.width() / max(self.width(), 1)
+            self.picked.emit(
+                img.pixelColor(
+                    min(int(pt.x() * k), img.width() - 1),
+                    min(int(pt.y() * k), img.height() - 1),
+                )
+            )
+
+    def mouseMoveEvent(self, e):
+        pt = QPointF(e.pos())
+        if self._drag:
+            r = self._rect()
+            self.markerDragged.emit(
+                self._drag,
+                (pt.x() - r.center().x()) / (r.width() / 2),
+                self._ndc_y(pt.y()),
+            )
+            return
+        hover = self._marker_at(pt)
+        if hover != self._hover:
+            self._hover = hover
+            self.setCursor(
+                Qt.CursorShape.SizeAllCursor if hover else Qt.CursorShape.ArrowCursor
+            )
+            self.update()
+
+    def mouseReleaseEvent(self, _):
+        if self._drag:
+            self._drag = None
+            self.update()
+            self.released.emit()
+
+    def leaveEvent(self, _):
+        if self._hover:
+            self._hover = None
+            self.update()
+
+
+class LightCompass(QWidget):
+    """Top-down direction picker. Centre = straight overhead, inner ring = horizon, outer edge = straight
+    below; up = behind the subject, down = towards the camera. Shows every light; drags the selected one.
+    """
+
+    changed = pyqtSignal(float, float)  # azimuth, elevation in degrees
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.lights, self.selected = [], 1  # lights: [(id, az, el, colour, on)]
+        self.setFixedHeight(150)
+
+    def _geom(self):
+        rad = min(self.width(), self.height()) / 2 - 12
+        return QPointF(self.width() / 2, self.height() / 2), rad
+
+    def _pos(self, az, el):
+        c, rad = self._geom()
+        r = (90 - el) / 180 * rad
+        a = math.radians(az)
+        return QPointF(c.x() + math.sin(a) * r, c.y() - math.cos(a) * r)
+
+    def _set_from(self, pt):
+        c, rad = self._geom()
+        dx, dy = pt.x() - c.x(), pt.y() - c.y()
+        r = min(math.hypot(dx, dy) / rad, 1.0)
+        self.changed.emit(math.degrees(math.atan2(dx, -dy)), 90 - r * 180)
+
+    def mousePressEvent(self, e):
+        self._set_from(QPointF(e.pos()))
+
+    def mouseMoveEvent(self, e):
+        self._set_from(QPointF(e.pos()))
+
+    def paintEvent(self, _):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c, rad = self._geom()
+        p.setPen(QPen(QColor(90, 90, 96), 1))
+        p.setBrush(QColor(28, 30, 34))
+        p.drawEllipse(c, rad, rad)
+        p.setBrush(QColor(40, 44, 50))
+        p.drawEllipse(c, rad / 2, rad / 2)  # horizon: inside = above, outside = below
+        p.drawLine(QPointF(c.x() - rad, c.y()), QPointF(c.x() + rad, c.y()))
+        p.drawLine(QPointF(c.x(), c.y() - rad), QPointF(c.x(), c.y() + rad))
+        p.setBrush(QColor(150, 150, 160))
+        p.drawEllipse(c, 4, 4)  # the subject
+        f = p.font()
+        f.setPointSizeF(max(f.pointSizeF() - 2, 6))
+        p.setFont(f)
+        p.setPen(QColor(130, 130, 136))
+        for text, x, y in (
+            ("BEHIND", 0, -rad - 2),
+            ("CAMERA", 0, rad + 10),
+            ("L", -rad - 8, 4),
+            ("R", rad + 8, 4),
+        ):
+            w = p.fontMetrics().horizontalAdvance(text)
+            p.drawText(QPointF(c.x() + x - w / 2, c.y() + y), text)
+        for lid, az, el, color, on in self.lights:
+            pt = self._pos(az, el)
+            col = QColor(color)
+            col.setAlpha(255 if on else 80)
+            p.setPen(
+                QPen(
+                    (
+                        QColor(255, 255, 255)
+                        if lid == self.selected
+                        else QColor(0, 0, 0, 160)
+                    ),
+                    2 if lid == self.selected else 1,
+                )
+            )
+            p.setBrush(col)
+            p.drawEllipse(
+                pt, 7 if lid == self.selected else 5, 7 if lid == self.selected else 5
+            )
+
+
+class ParamSlider(QWidget):
+    """Title + value readout above a plain slider, bound to a scene param."""
+
+    changed = pyqtSignal(str, float)
+
+    def __init__(self, key, title, fmt):
+        super().__init__()
+        # fmt: "pct", "num", "num2", "int", "deg", "angle" or "shadow"
+        self.key, self.fmt = (
+            key,
+            fmt,
+        )
+        self.lo, self.hi = scene.RANGES[key]
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(2)
+        head = QHBoxLayout()
+        self.title, self.readout = QLabel(title), QLabel()
+        self.title.setObjectName("head")
+        head.addWidget(self.title, 1)
+        head.addWidget(self.readout)
+        self.title.setVisible(bool(title))  # compact mode: slider only
+        self.readout.setVisible(bool(title))
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setRange(0, 1000)
+        self.slider.valueChanged.connect(self._moved)
+        lay.addLayout(head)
+        lay.addWidget(self.slider)
+
+    def _moved(self, v):
+        val = self.lo + (self.hi - self.lo) * v / 1000
+        if self.fmt == "int":
+            val = round(val)
+        self._show(val)
+        self.changed.emit(self.key, val)
+
+    def _show(self, val):
+        if self.fmt == "pct":
+            text = "%d%%" % round(val / self.hi * 100)
+        elif self.fmt == "deg":
+            text = "%d°" % round(val)
+        elif self.fmt == "num2":
+            text = "%.2f" % val
+        elif self.fmt == "angle":
+            text = "%.1f°" % val
+        elif self.fmt == "int":
+            text = "%d" % round(val)
+        elif self.fmt == "shadow":
+            text = "Off" if val < 0.05 else "%.1f" % val
+        else:
+            text = "%.1f" % val
+        self.readout.setText(text)
+
+    def set_value(self, val):
+        self.slider.blockSignals(True)
+        self.slider.setValue(round((val - self.lo) / (self.hi - self.lo) * 1000))
+        self.slider.blockSignals(False)
+        self._show(val)
+
+
+class Popup(QFrame):
+    """Overlay panel: a header plus a body that scrolls when it is taller than the preview."""
+
+    def __init__(self, title, parent, reset=None):
+        super().__init__(parent)
+        self.setObjectName("popup")
+        self.setVisible(False)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 4, 8)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 6, 0)
+        t = QLabel(title)
+        t.setObjectName("head")
+        head.addWidget(t, 1)
+        if reset:
+            b = QPushButton("Reset")
+            b.setObjectName("flat")
+            b.clicked.connect(reset)
+            head.addWidget(b)
+        lay.addLayout(head)
+        self.body = QWidget()
+        self.body.setObjectName("popupBody")
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0, 0, 6, 0)
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("popupScroll")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.body)
+        self.scroll.viewport().setAutoFillBackground(False)
+        lay.addWidget(self.scroll)
+        self._head = head
+
+    def fit(self, max_height):
+        """Size to the content, capped at max_height (the body scrolls beyond that)."""
+        m = self.layout().contentsMargins()
+        chrome = (
+            m.top()
+            + m.bottom()
+            + self._head.sizeHint().height()
+            + self.layout().spacing()
+        )
+        content = self.body.sizeHint()
+        h = min(chrome + content.height() + 2, max_height)
+        scrolling = h < chrome + content.height() + 2
+        bar = self.scroll.verticalScrollBar().sizeHint().width() if scrolling else 0
+        self.setFixedSize(
+            content.width() + m.left() + m.right() + bar, max(h, chrome + 40)
+        )
+
+
+def popup(title, parent, reset=None):
+    frame = Popup(title, parent, reset)
+    return frame, frame.body_layout
+
+
+# ---------------------------------------------------------------- docker
+class ZPickerDocker(DockWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Z-Picker")
+        root = QWidget()
+        root.setObjectName("root")
+        root.setStyleSheet(STYLE)
+        self.setWidget(root)
+        lay = QVBoxLayout(root)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+        self.times = load_times()
+        self.params = dict(scene.DEFAULTS)
+        self.base = BASE_DEFAULT
+        self.active, self.time_t, self.mode_name = 0, 0.2, "HSB"
+        self.ui = {"time_bar": True, "icons": True, "light": 1, "channels": True}
+        self._hue = 0.0
+        self._busy = False
+        self._load_state()
+
+        self.param_sliders = {}
+
+        # ---- toolbar
+        bar = QFrame()
+        bar.setObjectName("bar")
+        bl = QHBoxLayout(bar)
+        bl.setContentsMargins(6, 3, 6, 3)
+        bl.setSpacing(2)
+        self.btn_mat = tool_button("material", "Material")
+        self.btn_time = tool_button("time", "Time of day bar")
+        self.btn_flat = tool_button("albedo", "Albedo view (unlit flat colour)")
+        self.btn_channels = tool_button(
+            "channels", "Show the colour sliders (HSB / RGB / LAB / CMYK / Hue Cube)"
+        )
+        self.btn_lights = tool_button("bulb", "Lights")
+        self.btn_shape = tool_button("globe", "Select shape")
+        for b in (self.btn_mat, self.btn_time, self.btn_flat, self.btn_channels):
+            bl.addWidget(b)
+        bl.addStretch(1)
+        for b in (self.btn_lights, self.btn_shape):
+            bl.addWidget(b)
+        lay.addWidget(bar)
+
+        # ---- view with overlay panels
+        self.view = RenderView()
+        self.view.markerPressed.connect(self._select_light)
+        self.view.markerDragged.connect(self._on_marker_drag)
+        self.view.released.connect(lambda: self._schedule())
+        self.view.picked.connect(self._on_pick)
+        lay.addWidget(self.view, 1)
+        self._build_material_popup()
+        self._build_lights_popup()
+        self._build_shape_popup()
+        self._build_time_bar()
+        self.popups = {
+            self.btn_mat: self.mat_popup,
+            self.btn_lights: self.lights_popup,
+            self.btn_shape: self.shape_popup,
+        }
+        for btn in self.popups:
+            btn.clicked.connect(lambda _=False, b=btn: self._toggle_popup(b))
+        self.btn_time.setChecked(self.ui["time_bar"])
+        self.btn_time.clicked.connect(self._toggle_time_bar)
+        self.btn_flat.setChecked(bool(self.params["flat"]))
+        self.btn_flat.clicked.connect(lambda on: self._set_param("flat", bool(on)))
+
+        # ---- swatches
+        sw = QHBoxLayout()
+        sw.setContentsMargins(10, 8, 10, 4)
+        self.sw_btns = []
+        for i in range(len(SLOTS)):
+            b = QPushButton()
+            b.setFixedSize(30, 30)
+            b.clicked.connect(lambda _=False, i=i: self._select_slot(i))
+            self.sw_btns.append(b)
+            sw.addWidget(b)
+        sw.addStretch(1)
+        self.eyedrop = QPushButton("From FG")
+        self.eyedrop.setToolTip(
+            "Copy Krita's foreground colour into the selected swatch"
+        )
+        self.eyedrop.clicked.connect(self._from_fg)
+        self.preview = QPushButton()
+        self.preview.setFixedSize(40, 30)
+        self.preview.setToolTip("Send the selected colour to Krita's foreground")
+        self.preview.clicked.connect(self._to_fg)
+        sw.addWidget(self.eyedrop)
+        sw.addWidget(self.preview)
+        lay.addLayout(sw)
+
+        # ---- colour panel
+        head = QHBoxLayout()
+        head.setContentsMargins(10, 4, 10, 0)
+        self.caption = QLabel()
+        self.caption.setObjectName("caption")
+        self.hex = QLineEdit()
+        self.hex.setMaximumWidth(78)
+        self.hex.editingFinished.connect(self._on_hex)
+        self.mode = QComboBox()
+        self.mode.addItems(list(MODELS) + ["Hue Cube"])
+        self.mode.setCurrentText(self.mode_name)
+        self.mode.currentTextChanged.connect(self._on_mode)
+        head.addWidget(self.caption, 1)
+        head.addWidget(self.hex)
+        head.addWidget(self.mode)
+        lay.addLayout(head)
+
+        self.stack = QStackedWidget()
+        self.chan_page = QWidget()
+        self.chan_lay = QVBoxLayout(self.chan_page)
+        self.chan_lay.setContentsMargins(10, 4, 10, 4)
+        self.cube = HueCube()
+        self.cube.changed.connect(self._on_cube)
+        cube_page = QWidget()
+        cl = QVBoxLayout(cube_page)
+        cl.setContentsMargins(10, 4, 10, 4)
+        cl.addWidget(self.cube)
+        self.stack.addWidget(self.chan_page)
+        self.stack.addWidget(cube_page)
+        lay.addWidget(self.stack)
+        self.footer = QLabel()
+        self.footer.setObjectName("mode")
+        self.footer.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.footer.setContentsMargins(10, 2, 10, 4)
+        lay.addWidget(self.footer)
+        self.chan_widgets = []
+        self._rebuild_channels()
+        self.btn_channels.clicked.connect(self._toggle_channels)
+        self._show_channels(self.ui["channels"])
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._render)
+        self._sync_ui()
+        self.time_bar.setVisible(self.ui["time_bar"])
+        self._schedule()
+
+    def canvasChanged(self, canvas):
+        pass  # required override; this docker doesn't depend on the canvas
+
+    # ---------------------------------------------------------------- panels
+    def _register_overlay(self, widget, anchor):
+        self.view.overlays.append((widget, anchor))
+
+    def _build_material_popup(self):
+        self.mat_popup, pl = popup("MATERIAL", self.view, self._reset_material)
+        for key, title, fmt in MATERIAL:
+            ps = ParamSlider(key, title, fmt)
+            ps.changed.connect(lambda k, v: self._set_param(k, v))
+            self.param_sliders[key] = ps
+            pl.addWidget(ps)
+        row = QHBoxLayout()
+        label = QLabel("ANTI-ALIASING")
+        label.setObjectName("head")
+        self.aa_sw = QCheckBox()
+        self.aa_sw.setToolTip("Smooth edges by rendering 4 samples per pixel (slower)")
+        self.aa_sw.toggled.connect(lambda on: self._set_param("aa", bool(on)))
+        row.addWidget(label, 1)
+        row.addWidget(self.aa_sw)
+        pl.addLayout(row)
+        row = QHBoxLayout()
+        label = QLabel("GLOBAL ILLUMINATION")
+        label.setObjectName("head")
+        self.gi_sw = QCheckBox()
+        self.gi_sw.setToolTip(
+            "Path-traced bounce light and colour bleeding. Refines for ~1-2 s after each change;\n"
+            "toon shading and albedo view use the fast renderer instead."
+        )
+        self.gi_sw.toggled.connect(lambda on: self._set_param("gi", bool(on)))
+        row.addWidget(label, 1)
+        row.addWidget(self.gi_sw)
+        pl.addLayout(row)
+        for key, title, fmt in GI_SLIDERS:
+            ps = ParamSlider(key, title, fmt)
+            ps.changed.connect(lambda k, v: self._set_param(k, v))
+            self.param_sliders[key] = ps
+            pl.addWidget(ps)
+        row = QHBoxLayout()
+        label = QLabel("TONE MAPPING")
+        label.setObjectName("head")
+        self.tone_box = QComboBox()
+        for name in scene.TONEMAPS:
+            self.tone_box.addItem(TONEMAP_LABELS[name], name)
+        self.tone_box.setToolTip(
+            "How bright light is fitted to the screen. AgX and ACES are filmic: highlights fade\n"
+            "to white smoothly and very bright colours don't shift hue."
+        )
+        self.tone_box.currentIndexChanged.connect(
+            lambda i: self._set_param("tonemap", self.tone_box.itemData(i))
+        )
+        row.addWidget(label, 1)
+        row.addWidget(self.tone_box)
+        pl.addLayout(row)
+        row = QHBoxLayout()
+        label = QLabel("HDRI")
+        label.setObjectName("head")
+        self.hdri_label = QLabel()
+        self.hdri_label.setObjectName("caption")
+        load = QPushButton("Load…")
+        load.setToolTip(
+            "Light the scene with an environment image (Radiance .hdr, equirectangular):\n"
+            "it replaces the sky colours in the background, ambient light and reflections."
+        )
+        load.clicked.connect(self._load_hdri)
+        clear = QPushButton("✕")
+        clear.setFixedWidth(26)
+        clear.setToolTip("Back to the sky colours")
+        clear.clicked.connect(lambda: self._set_param("hdri", ""))
+        row.addWidget(label)
+        row.addWidget(self.hdri_label, 1)
+        row.addWidget(load)
+        row.addWidget(clear)
+        pl.addLayout(row)
+        for key, title, fmt in ENV_SLIDERS:
+            ps = ParamSlider(key, title, fmt)
+            ps.changed.connect(lambda k, v: self._set_param(k, v))
+            self.param_sliders[key] = ps
+            pl.addWidget(ps)
+        self._register_overlay(self.mat_popup, "left")
+
+    def _load_hdri(self):
+        start = os.path.dirname(self.params["hdri"]) if self.params["hdri"] else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Load HDRI", start, "Radiance HDR (*.hdr *.pic);;All files (*)"
+        )
+        if path:
+            self._set_param("hdri", path)
+
+    def _reset_material(self):
+        for key, _t, _f in MATERIAL + GI_SLIDERS + ENV_SLIDERS:
+            self.params[key] = scene.DEFAULTS[key]
+        for key in ("tonemap", "hdri"):
+            self.params[key] = scene.DEFAULTS[key]
+        self._sync_ui()
+        self._schedule()
+
+    def _build_lights_popup(self):
+        self.lights_popup, pl = popup("LIGHTS", self.view)
+        tabs = QHBoxLayout()
+        tabs.setSpacing(3)
+        self.light_tabs = []
+        for n, light in enumerate(scene.LIGHT_DEFAULTS, 1):
+            b = QPushButton("%d %s" % (n, light["name"]))
+            b.setCheckable(True)
+            b.clicked.connect(lambda _=False, n=n: self._select_light(n))
+            self.light_tabs.append(b)
+            tabs.addWidget(b)
+        pl.addLayout(tabs)
+
+        head = QHBoxLayout()
+        self.light_title = QLabel()
+        self.light_color = QPushButton()
+        self.light_color.setFixedSize(26, 18)
+        self.light_color.setToolTip("Light colour")
+        self.light_color.clicked.connect(
+            lambda: self._pick_param_color(self._lk("color"))
+        )
+        self.light_on = QCheckBox()
+        self.light_on.setToolTip("Light on/off")
+        self.light_on.toggled.connect(
+            lambda on: self._set_param(self._lk("on"), bool(on))
+        )
+        head.addWidget(self.light_title, 1)
+        head.addWidget(self.light_color)
+        head.addWidget(self.light_on)
+        pl.addLayout(head)
+
+        self.compass = LightCompass()
+        self.compass.setToolTip(
+            "Drag to aim the selected light. Centre = overhead, ring = horizon, edge = below."
+        )
+        self.compass.changed.connect(self._on_compass)
+        pl.addWidget(self.compass)
+
+        self.light_sliders = {}
+        for field, title, fmt in LIGHT_SLIDERS:
+            ps = ParamSlider(scene.lkey(1, field), title, fmt)
+            ps.changed.connect(lambda k, v: self._set_param(k, v))
+            self.light_sliders[field] = ps
+            pl.addWidget(ps)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Show icons on preview"), 1)
+        self.icons_sw = QCheckBox()
+        self.icons_sw.toggled.connect(self._on_icons)
+        row.addWidget(self.icons_sw)
+        pl.addLayout(row)
+        self._register_overlay(self.lights_popup, "right")
+
+    def _lk(self, field):
+        return scene.lkey(self.ui["light"], field)
+
+    def _select_light(self, n):
+        self.ui["light"] = n
+        for field, ps in self.light_sliders.items():
+            ps.key = scene.lkey(n, field)
+        self._sync_ui()
+        self._update_markers()
+        self.view.update()
+        self._save_state()
+
+    def _on_compass(self, az, el):
+        self.params[self._lk("az")] = az
+        self.params[self._lk("el")] = el
+        self._sync_ui()
+        self._schedule()
+
+    def _build_shape_popup(self):
+        self.shape_popup, pl = popup("SELECT SHAPE", self.view)
+        self.shape_btns = {}
+        for s in scene.SHAPES:
+            b = QPushButton(shape_label(s))
+            b.clicked.connect(lambda _=False, s=s: self._set_shape(s))
+            self.shape_btns[s] = b
+            pl.addWidget(b)
+        row = QHBoxLayout()
+        label = QLabel("FLAT FACES")
+        label.setObjectName("head")
+        self.faceted_sw = QCheckBox()
+        self.faceted_sw.setToolTip(
+            "Shade the shapes with flat faces (low-poly look) instead of smoothly.\n"
+            "Models use their own triangles; the other shapes use the Facets count."
+        )
+        self.faceted_sw.toggled.connect(lambda on: self._set_param("faceted", bool(on)))
+        row.addWidget(label, 1)
+        row.addWidget(self.faceted_sw)
+        pl.addLayout(row)
+        ps = ParamSlider("facets", "FACETS", "int")
+        ps.setToolTip(
+            "How many flat faces go around the built-in shapes (with Flat faces on)"
+        )
+        ps.changed.connect(lambda k, v: self._set_param(k, v))
+        self.param_sliders["facets"] = ps
+        pl.addWidget(ps)
+        ps = ParamSlider("rotation", "ROTATION", "deg")
+        ps.setToolTip("Turn the shapes about the vertical axis")
+        ps.changed.connect(lambda k, v: self._set_param(k, v))
+        self.param_sliders["rotation"] = ps
+        pl.addWidget(ps)
+        self._register_overlay(self.shape_popup, "right")
+
+    def _build_time_bar(self):
+        self.time_bar = QFrame(self.view)
+        self.time_bar.setObjectName("timebar")
+        tl = QVBoxLayout(self.time_bar)
+        tl.setContentsMargins(8, 4, 8, 6)
+        tl.setSpacing(0)
+        labels = TimeLabels(self.times)
+        labels.picked.connect(self._on_time)
+        self.time_slider = GradientSlider(
+            lambda: [
+                QColor(c)
+                for c in ("#ffb070", "#7fc8ff", "#ffc070", "#ff6a30", "#3a4aa0")
+            ]
+        )
+        self.time_slider.valueChanged.connect(self._on_time)
+        tl.addWidget(labels)
+        tl.addWidget(self.time_slider)
+        self.time_bar.setVisible(True)
+        self._register_overlay(self.time_bar, "bottom")
+
+    def _toggle_popup(self, btn):
+        for b, pop in self.popups.items():
+            on = b is btn and btn.isChecked()
+            b.setChecked(on)
+            pop.setVisible(on)
+        self.view.layout_overlays()
+
+    def _toggle_time_bar(self, on):
+        self.ui["time_bar"] = bool(on)
+        self.time_bar.setVisible(bool(on))
+        self.view.layout_overlays()
+        self._save_state()
+
+    def _toggle_channels(self, on):
+        self.ui["channels"] = bool(on)
+        self._show_channels(bool(on))
+        self._save_state()
+
+    def _show_channels(self, on):
+        """Show/hide the colour model picker, its sliders and the footer (swatches and hex stay)."""
+        for widget in (self.mode, self.stack, self.footer):
+            widget.setVisible(on)
+
+    def _on_icons(self, on):
+        if not self._busy:
+            self.ui["icons"] = bool(on)
+            self._update_markers()
+            self.view.update()
+            self._save_state()
+
+    # ---------------------------------------------------------------- state
+    def _load_state(self):
+        krita = Krita.instance()
+        saved = krita.readSetting(
+            SETTINGS_GROUP, SETTINGS_KEY, ""
+        ) or krita.readSetting(*LEGACY_SETTINGS, "")
+        try:
+            s = json.loads(saved or "{}")
+        except ValueError:
+            s = {}
+        self.params.update(
+            {k: v for k, v in s.get("params", {}).items() if k in scene.DEFAULTS}
+        )
+        self.base = s.get("base", self.base)
+        self.active = min(s.get("active", 0), len(SLOTS) - 1)
+        self.time_t = s.get("time", self.time_t)
+        self.mode_name = s.get("mode", self.mode_name)
+        self.ui.update(s.get("ui", {}))
+
+    def _save_state(self):
+        Krita.instance().writeSetting(
+            SETTINGS_GROUP,
+            SETTINGS_KEY,
+            json.dumps(
+                {
+                    "params": self.params,
+                    "base": self.base,
+                    "active": self.active,
+                    "time": self.time_t,
+                    "mode": self.mode.currentText(),
+                    "ui": self.ui,
+                }
+            ),
+        )
+
+    def _slot_color(self, i=None):
+        key = SLOTS[self.active if i is None else i][0]
+        return QColor(self.base if key == "base" else self.params[key])
+
+    def _set_slot_color(self, qc):
+        key = SLOTS[self.active][0]
+        if key == "base":
+            self.base = qc.name()
+        else:
+            self.params[key] = qc.name()
+        self._sync_ui()
+        self._schedule()
+
+    # ---------------------------------------------------------------- ui sync
+    def _sync_ui(self):
+        self._busy = True
+        for key, ps in self.param_sliders.items():
+            ps.set_value(self.params[key])
+        self._sync_lights()
+        self.aa_sw.setChecked(bool(self.params["aa"]))
+        self.gi_sw.setChecked(bool(self.params["gi"]))
+        self.faceted_sw.setChecked(bool(self.params["faceted"]))
+        tone = self.tone_box.findData(self.params["tonemap"])
+        self.tone_box.setCurrentIndex(max(tone, 0))
+        self.btn_channels.setChecked(self.ui["channels"])
+        name = os.path.basename(self.params["hdri"])
+        self.hdri_label.setText(name or "sky colours")
+        self.hdri_label.setToolTip(self.params["hdri"])
+        self.time_slider.setValue(self.time_t)
+        self.icons_sw.setChecked(self.ui["icons"])
+        self.btn_flat.setChecked(bool(self.params["flat"]))
+        for s, b in self.shape_btns.items():
+            b.setText(("● " if s == self.params["shape"] else "   ") + shape_label(s))
+        for i, b in enumerate(self.sw_btns):
+            ring = "3px solid #ffffff" if i == self.active else "2px solid #111111"
+            b.setStyleSheet(
+                "background:%s; border:%s; border-radius:15px;"
+                % (self._slot_color(i).name(), ring)
+            )
+        c = self._slot_color()
+        self.preview.setStyleSheet("background:%s; border:1px solid #111;" % c.name())
+        self.hex.setText(c.name())
+        self.caption.setText(SLOTS[self.active][1])
+        self.footer.setText(SLOTS[self.active][2])
+        h, s, v = self._hsv(c)
+        self.cube.set_hsv(h, s, v)
+        if self.mode.currentText() != "Hue Cube":
+            vals = self._vals(c)
+            for (sl, spin), val, (lo, hi) in zip(
+                self.chan_widgets, vals, self.model.ranges
+            ):
+                sl.setValue((val - lo) / (hi - lo))
+                spin.setValue(val)
+        self._busy = False
+
+    def _sync_lights(self):
+        p, sel = self.params, self.ui["light"]
+        for n, b in enumerate(self.light_tabs, 1):
+            b.setChecked(n == sel)
+            on = p[scene.lkey(n, "on")]
+            b.setStyleSheet(
+                "border-bottom:3px solid %s; %s"
+                % (
+                    p[scene.lkey(n, "color")] if on else "#444",
+                    "background:#2a3a4c;" if n == sel else "",
+                )
+            )
+        self.light_title.setText(
+            "Light %d - %s" % (sel, scene.LIGHT_DEFAULTS[sel - 1]["name"])
+        )
+        self.light_color.setStyleSheet(
+            "background:%s; border:1px solid #111;" % p[self._lk("color")]
+        )
+        self.light_on.setChecked(bool(p[self._lk("on")]))
+        for field, ps in self.light_sliders.items():
+            ps.key = self._lk(field)
+            ps.set_value(p[ps.key])
+        self.compass.selected = sel
+        self.compass.lights = [
+            (
+                n,
+                p[scene.lkey(n, "az")],
+                p[scene.lkey(n, "el")],
+                p[scene.lkey(n, "color")],
+                p[scene.lkey(n, "on")],
+            )
+            for n in range(1, scene.LIGHT_COUNT + 1)
+        ]
+        self.compass.update()
+
+    def _hsv(self, c):
+        h, s, v = c.hueF(), c.saturationF(), c.valueF()
+        if s > 1e-3 and v > 1e-3 and h >= 0:
+            self._hue = h
+        return self._hue, s, v
+
+    def _vals(self, c):
+        vals = list(self.model.to_vals(c.redF(), c.greenF(), c.blueF()))
+        if self.model is MODELS["HSB"]:
+            vals[0] = self._hsv(c)[0] * 360
+        return vals
+
+    def _on_mode(self, name):
+        self._rebuild_channels()
+        self._save_state()
+
+    def _rebuild_channels(self):
+        name = self.mode.currentText()
+        self.stack.setCurrentIndex(1 if name == "Hue Cube" else 0)
+        while self.chan_lay.count():
+            item = self.chan_lay.takeAt(0)
+            if item.layout():
+                while item.layout().count():
+                    w = item.layout().takeAt(0).widget()
+                    if w:
+                        w.deleteLater()
+        self.chan_widgets = []
+        if name != "Hue Cube":
+            self.model = MODELS[name]
+            for i, (label, (lo, hi)) in enumerate(
+                zip(self.model.names, self.model.ranges)
+            ):
+                row = QHBoxLayout()
+                sl = GradientSlider(lambda i=i: self._channel_stops(i))
+                sl.valueChanged.connect(lambda u, i=i: self._on_channel(i, u))
+                spin = QDoubleSpinBox()
+                spin.setRange(lo, hi)
+                spin.setDecimals(0)
+                spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+                spin.setFixedWidth(52)
+                spin.valueChanged.connect(lambda v, i=i: self._on_spin(i, v))
+                self.chan_widgets.append((sl, spin))
+                row.addWidget(QLabel(label))
+                row.addWidget(sl, 1)
+                row.addWidget(spin)
+                self.chan_lay.addLayout(row)
+        self._sync_ui()
+
+    def _channel_stops(self, i):
+        vals = self._vals(self._slot_color())
+        lo, hi = self.model.ranges[i]
+        if self.model is MODELS["HSB"] and i == 0:
+            vals[1], vals[2] = 100, 100
+        out = []
+        for k in range(9):
+            vals[i] = lo + (hi - lo) * k / 8
+            r, g, b = (min(max(x, 0.0), 1.0) for x in self.model.from_vals(*vals))
+            out.append(QColor.fromRgbF(r, g, b))
+        return out
+
+    # ---------------------------------------------------------------- colour events
+    def _apply_vals(self, vals):
+        r, g, b = (min(max(x, 0.0), 1.0) for x in self.model.from_vals(*vals))
+        self._set_slot_color(QColor.fromRgbF(r, g, b))
+
+    def _on_channel(self, i, u):
+        if self._busy:
+            return
+        vals = self._vals(self._slot_color())
+        lo, hi = self.model.ranges[i]
+        vals[i] = lo + (hi - lo) * u
+        if self.model is MODELS["HSB"] and i == 0:
+            self._hue = vals[0] / 360
+        self._apply_vals(vals)
+
+    def _on_spin(self, i, v):
+        if self._busy:
+            return
+        vals = self._vals(self._slot_color())
+        vals[i] = v
+        if self.model is MODELS["HSB"] and i == 0:
+            self._hue = v / 360
+        self._apply_vals(vals)
+
+    def _on_cube(self, h, s, v):
+        self._hue = h
+        self._set_slot_color(QColor.fromHsvF(h, s, v))
+
+    def _on_hex(self):
+        qc = QColor(self.hex.text().strip())
+        if qc.isValid():
+            self._set_slot_color(qc)
+
+    def _select_slot(self, i):
+        self.active = i
+        self._sync_ui()
+        self._save_state()
+
+    # ---------------------------------------------------------------- param events
+    def _set_param(self, key, value):
+        if self._busy:
+            return
+        self.params[key] = value
+        self._sync_ui()
+        self._schedule()
+
+    def _set_shape(self, shape):
+        self._set_param("shape", shape)
+
+    def _pick_param_color(self, key):
+        qc = QColorDialog.getColor(QColor(self.params[key]), self, key)
+        if qc.isValid():
+            self._set_param(key, qc.name())
+
+    def _on_time(self, t):
+        self.time_t = t
+        self.params.update(time_params(self.times, t))
+        self._sync_ui()
+        self._schedule()
+
+    def _on_marker_drag(self, n, x, y):
+        _mx, _my, behind = light_marker(
+            self.params[scene.lkey(n, "az")], self.params[scene.lkey(n, "el")]
+        )
+        self.params[scene.lkey(n, "az")] = marker_to_az(x, behind)
+        self.params[scene.lkey(n, "el")] = y_to_el(y)
+        self._sync_ui()
+        self._schedule()
+
+    def _on_pick(self, qc):
+        self._set_krita_fg(qc)
+
+    # ---------------------------------------------------------------- krita sync
+    def _view(self):
+        w = Krita.instance().activeWindow()
+        return (
+            w.activeView()
+            if w and w.activeView() and w.activeView().document()
+            else None
+        )
+
+    def _from_fg(self):
+        v = self._view()
+        if v:
+            self._set_slot_color(v.foregroundColor().colorForCanvas(v.canvas()))
+
+    def _to_fg(self):
+        self._set_krita_fg(self._slot_color())
+
+    def _set_krita_fg(self, qc):
+        v = self._view()
+        if v:
+            from krita import ManagedColor
+
+            v.setForeGroundColor(ManagedColor.fromQColor(qc, v.canvas()))
+
+    # ---------------------------------------------------------------- render
+    def _schedule(self):
+        """Redraw once the current batch of changes is done (one redraw per event-loop pass)."""
+        self._timer.start(0)
+        self._save_state()
+
+    def _update_markers(self):
+        p = self.params
+        m = []
+        if self.ui["icons"]:
+            for n in range(1, scene.LIGHT_COUNT + 1):
+                x, y, behind = light_marker(
+                    p[scene.lkey(n, "az")], p[scene.lkey(n, "el")]
+                )
+                m.append(
+                    (
+                        n,
+                        x,
+                        y,
+                        p[scene.lkey(n, "color")],
+                        p[scene.lkey(n, "on")],
+                        behind,
+                    )
+                )
+        self.view.markers = m
+        self.view.selected = self.ui["light"]
+
+    def _render(self):
+        self.view.set_scene(dict(self.params), self.base)
+        self._update_markers()
+        self.view.layout_overlays()
+        self.view.update()
