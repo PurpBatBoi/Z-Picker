@@ -29,7 +29,14 @@ Linux, Windows and macOS.
 
 ## Install
 
-1. Download `z_picker.zip`, or build it (see below).
+1. Build the installable archive from the repository root:
+
+   ```sh
+   python3 tools/package.py
+   ```
+
+   Then choose `dist/z_picker.zip` in Krita. A GitHub release can also attach this archive for
+   direct download.
 2. In Krita: Tools > Scripts > Import Python Plugin from File..., then choose the zip.
 3. Restart Krita, enable "Z-Picker" under Settings > Configure Krita > Python Plugin Manager, and
    restart again.
@@ -57,7 +64,6 @@ resource folder (on Linux `~/.local/share/krita/pykrita/`) instead.
   it into `meshes/<name>.npz` and add `<name>` to `SHAPES` in `scene.py`.
 - `tools/package.py`: builds `dist/z_picker.zip`.
 - `models/`: the source models of the shapes.
-- `reference/`: design references.
 
 Python is formatted with [Black](https://github.com/psf/black): `uvx black .`
 
@@ -70,7 +76,18 @@ terms of the GNU General Public License as published by the Free Software Founda
 version 3 of the License, or (at your option) any later version. See `LICENSE`. They are
 distributed in the hope that they will be useful, but WITHOUT ANY WARRANTY.
 
+The plugin code and shaders are licensed under GPL-3.0-or-later as stated above. The meshes in
+`models/` are Blender built-in primitive meshes, including Suzanne. Blender's primitive mesh data
+is part of `bmo_primitive.cc`, which Blender licenses under GPL-2.0-or-later; the included GPL-3.0
+license is a later version permitted by those terms. Blender describes Suzanne as a gift from old
+NaN to the community. The bundled `meshes/*.npz` files are prepared from these source meshes and
+are covered by the same terms.
+
 ## Credits
+
+The meshes are derived from Blender's built-in primitives (Blender Authors; Suzanne originated as a
+gift from old NaN). See [Blender's primitive mesh source](https://projects.blender.org/blender/blender/src/branch/main/source/blender/bmesh/operators/bmo_primitive.cc)
+and [Blender's license information](https://www.blender.org/about/license/).
 
 The shaders use published formulas:
 
