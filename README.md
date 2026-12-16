@@ -1,5 +1,8 @@
 # Z-Picker
 
+<img width="1364" height="876" alt="image" src="https://github.com/user-attachments/assets/276142b5-2b0b-4977-b31a-7d19009240b1" />
+
+
 A colour picker docker for Krita that shows your colour on lit 3D shapes. Set up a sky, ground and
 up to four lights, pick a time of day and a material, then click anywhere on the preview to pick the
 lit colour.
