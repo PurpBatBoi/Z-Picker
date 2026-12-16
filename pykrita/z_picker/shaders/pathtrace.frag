@@ -30,7 +30,7 @@ vec3 coneDir(vec3 axis, float spread) {  // random direction within a small cone
 }
 // Shadow ray; softness comes from jittering the light direction. See-through shapes let (tinted) light through.
 vec3 visible(vec3 p, vec3 dir) {
-    return objectsHit(p, dir, 1e9, true, true, false).kind == 1 ? shadowThrough() : vec3(1.0);
+    return objectsHit(p, dir, 1e9, true, true, 1, false).kind == 1 ? shadowThrough() : vec3(1.0);
 }
 vec3 sphereDir() {  // uniform random direction
     float z = 2.0 * rnd() - 1.0, r = sqrt(max(1.0 - z * z, 0.0)), phi = 6.2831853 * rnd();
@@ -60,7 +60,7 @@ bool randomWalk(inout vec3 p, vec3 n, vec3 alb, inout vec3 thr, out vec3 nOut) {
         float u = rnd();
         float st = u < 1.0 / 3.0 ? sigmaT.r : (u < 2.0 / 3.0 ? sigmaT.g : sigmaT.b);
         float s = k < 128 ? -log(max(1.0 - rnd(), 1e-7)) / st : 1e3;
-        Hit h = objectsHit(p, d, s, false, false, true);
+        Hit h = objectsHit(p, d, s, false, false, 0, true);
         if (h.kind == 1) {  // reached the surface first
             vec3 tr = exp(-(k < 128 ? sigmaT : sigmaT - sigmaS) * h.t);
             thr *= k < 128 ? tr / dot(tr, vec3(1.0 / 3.0)) : tr;
@@ -139,16 +139,36 @@ vec3 tracePath(vec2 frag) {
 #if COAT
         if (obj) under = coatThrough(ndv);
 #endif
-        if (obj) rad += thr * under * emitCol;  // glowing shapes light the scene through the bounces
         vec3 start = pos + n * SURFACE_BIAS;
         vec3 direct = vec3(0.0);
-        for (int i = 0; i < 4; i++) {
+        bool toonHit = false;
+#if TOON
+        if (b == 0 && toon > 0.0) {
+            // Toon shading: the camera's surface gets the real-time renderer's toon shading of the
+            // lights (lightSurface), with shadow rays toward each light's cone. Its ambient light is
+            // what the bounces after it bring, as unbanded as everywhere else.
+            toonHit = true;
+            vec4 shadow = vec4(1.0);
+            for (int i = 0; i < 4; i++) {
+                if (dot(lcol[i], lcol[i]) <= 0.0) continue;
+                vec3 Ld = coneDir(ldir[i], lsize[i]);
+                bool clear = dot(n, Ld) > -wrapv
+                           && objectsHit(shadowOrigin(pos, n, Ld, obj), Ld, 1e9, true, true, 1, false).kind == 0;
+                shadow[i] = clear ? 1.0 : 0.0;
+            }
+            // no thickness rays: subsurface light shining through is left out
+            Lit lit = lightSurface(pos, n, v, alb, obj, 1.0, vec3(0.0), shadow, vec4(2.0));
+            direct = under * ((1.0 - refl) * lit.diffuse + lit.extra) + lit.coat;  // emission included
+        }
+#endif
+        if (obj && !toonHit) rad += thr * under * emitCol;  // glowing shapes light the scene through the bounces
+        for (int i = 0; i < 4 && !toonHit; i++) {
             if (dot(lcol[i], lcol[i]) <= 0.0) continue;
             // Every light casts ray-traced shadows. Its size (the cone its rays come from) sets the
             // penumbra: a point light gives a hard shadow, a large light a soft one.
             vec3 Ld = coneDir(ldir[i], lsize[i]);
             float ndl = dot(n, Ld), nl = clamp(ndl, 0.0, 1.0);
-            vec3 vis = ndl > -wrapv ? visible(start, Ld) : vec3(0.0);
+            vec3 vis = ndl > -wrapv ? visible(shadowOrigin(pos, n, Ld, obj), Ld) : vec3(0.0);
             float on = obj && diffRough > 0.0 ? orenNayar(Ld, v, ndl, ndv) : 1.0;
             // diffuse; subsurface light is gathered where the random walk comes out instead
             vec3 lit = alb * diffuse(ndl) * on * kd * (1.0 - refl) * (1.0 - sss);
@@ -193,7 +213,7 @@ vec3 tracePath(vec2 frag) {
                 if (dot(rd, n) >= 0.0) rd = refract(d, n, 1.0 / ior);
                 vec3 p = pos - n * 0.005;
                 for (int k = 0; k < 6; k++) {
-                    Hit hi = objectsHit(p, rd, 1e3, false, false, true);
+                    Hit hi = objectsHit(p, rd, 1e3, false, false, 0, true);
                     if (hi.kind == 0) break;  // no surface ahead (a mesh with holes): leave as is
                     p += rd * hi.t;
                     thr *= glassTint(hi.t);
@@ -220,7 +240,9 @@ vec3 tracePath(vec2 frag) {
             } else {
                 specular = false;
                 thr *= (obj ? (1.0 - metal) / (1.0 - trans) : 1.0) * (1.0 - refl) / (1.0 - pm);
-                if (obj && rnd() < sss) {  // subsurface: the walk gives the colour
+                // subsurface: the walk gives the colour (toon: lightSurface already gave the light
+                // under the camera's surface)
+                if (obj && !toonHit && rnd() < sss) {
                     vec3 nOut;
                     o = pos;
                     if (!randomWalk(o, n, alb, thr, nOut)) break;

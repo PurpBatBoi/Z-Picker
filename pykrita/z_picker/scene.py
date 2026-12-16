@@ -7,7 +7,7 @@ All colours in `params` are "#rrggbb" sRGB strings; shading happens in linear li
 import math
 
 # Every shape is a triangle mesh, meshes/<name>.npz, prepared from a model by tools/prep_mesh.py.
-SHAPES = ("sphere", "sphere_low")
+SHAPES = ("sphere", "sphere_low", "suzanne")
 SHAPE_LABELS = {"sphere_low": "Low-poly sphere"}  # others: capitalised
 
 LIGHT_COUNT = 4

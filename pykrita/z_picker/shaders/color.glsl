@@ -3,6 +3,17 @@
 uniform float expo;
 uniform int toneMode;  // index into scene.TONEMAPS: 0 = soft roll-off, 1 = AgX, 2 = ACES
 
+// Linear sRGB from the cube roots of OKLab's LMS cone responses (Bjorn Ottosson; gpu.py:
+// _oklab_roots goes the other way). OKLab is linear in those roots, so colours mixed there mix in
+// OKLab, which blends the way colour is seen: even steps of lightness, no muddy grey between
+// opposite hues.
+vec3 oklabRootsToLinear(vec3 r) {
+    vec3 lms = r * r * r;
+    return max(vec3(dot(lms, vec3(4.0767416621, -3.3077115913, 0.2309699292)),
+                    dot(lms, vec3(-1.2684380046, 2.6097574011, -0.3413193965)),
+                    dot(lms, vec3(-0.0041960863, -0.7034186147, 1.7076147010))), 0.0);
+}
+
 vec3 toSrgb(vec3 c) {
     c = clamp(c, 0.0, 1.0);
     return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));

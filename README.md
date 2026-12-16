@@ -4,8 +4,8 @@ A colour picker docker for Krita that shows your colour on lit 3D shapes. Set up
 up to four lights, pick a time of day and a material, then click anywhere on the preview to pick the
 lit colour.
 
-- Shapes: triangle meshes (a sphere and a low-poly sphere), ray-traced on the GPU. They can be
-  rotated and shown with flat faces.
+- Shapes: triangle meshes (a sphere, a low-poly sphere and Suzanne, the Blender monkey),
+  ray-traced on the GPU. They can be rotated and shown with flat faces.
 - Materials: modelled on Blender's Principled BSDF. Metallic, roughness, IOR and alpha, plus
   diffuse, subsurface, specular, transmission (with thin walls), coat, sheen, emission and thin film
   sections. Also toon shading, with its own shadow colour, bands, highlight and rim, and an albedo
@@ -47,7 +47,11 @@ resource folder (on Linux `~/.local/share/krita/pykrita/`) instead.
   - `hdr.py`: reads `.hdr` files.
   - `colorspace.py`: the colour slider models.
   - `shaders/`: GLSL. `scene.glsl` holds the ray tracing of the meshes and the shading, `fast.frag`
-    is the real-time renderer and `pathtrace.frag` the global illumination.
+    is the real-time renderer and `pathtrace.frag` the global illumination. The real-time renderer
+    finds what the camera sees by rasterizing the meshes (`visibility.vert`, `visibility.frag`) and
+    keeps the camera samples' shadow, ambient occlusion and subsurface rays (`rays.frag`) until the
+    shape or the lights change, adding more of them while the preview is still, so a new colour or
+    material traces only reflections and transmission.
   - `meshes/`: the shapes, prepared from `models/`.
 - `tools/prep_mesh.py`: prepares a 3D model as a shape (see its docstring). To add a shape, prepare
   it into `meshes/<name>.npz` and add `<name>` to `SHAPES` in `scene.py`.

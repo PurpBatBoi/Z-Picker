@@ -228,8 +228,8 @@ TIPS = {
     "emission": "Glow strength. With global illumination the shapes light the scene",
     "film": "Thin film (soap bubble, oil slick): rainbow-coloured reflections. 0 = none",
     "film_ior": "Index of refraction of the film",
-    "toon": "Cel shading: the lights' direct light in flat bands. Ambient and bounce light stay\n"
-    "smooth. Global illumination is off while it is on",
+    "toon": "Cel shading: the lights' direct light in flat bands. Ambient light and global\n"
+    "illumination's bounce light stay smooth",
     "toon_bands": "Tones the direct light is split into (2 = lit / shadow)",
     "toon_soft": "Softness of the band edges",
     "toon_pos": "Where the band edges sit: higher = more of the shape in shadow",
@@ -239,7 +239,7 @@ TIPS = {
     "toon_rim": "Width of the rim light band",
     "aa": "Smooth edges by rendering 4 samples per pixel (slower)",
     "gi": "Path-traced bounce light and colour bleeding. Refines for ~1-2 s after each change;\n"
-    "toon shading and albedo view use the fast renderer instead.",
+    "the albedo view uses the fast renderer instead. With toon shading the bands stay.",
     "ground_on": "Show the ground. Off: the shapes float in the sky, lit by it from below too.",
     "fog": "Depth fog behind the main shape",
 }
@@ -658,7 +658,7 @@ class RenderView(QOpenGLWidget):
         self.update()
 
     def _gi_active(self):
-        """Path trace now? Only for realistic shading (toon and albedo view keep the fast renderer)."""
+        """Path trace now? Not in the albedo view, which keeps the fast renderer."""
         if (
             self.gpu is None
             or self.gpu.pt_prog is None
@@ -667,12 +667,7 @@ class RenderView(QOpenGLWidget):
         ):
             return False
         p = self.scene[0]
-        return (
-            bool(p.get("gi"))
-            and not p.get("flat")
-            and p.get("toon", 0) <= 0
-            and self._settled
-        )
+        return bool(p.get("gi")) and not p.get("flat") and self._settled
 
     def _gi_target(self):
         return int(round(self.scene[0]["gi_samples"]))
@@ -738,6 +733,10 @@ class RenderView(QOpenGLWidget):
                 if not shown:
                     try:
                         self.gpu.draw(self.scene[0], self.scene[1], x, y, w, h)
+                        if self.gpu.rays_pending() and not self._grabbing:
+                            QTimer.singleShot(
+                                0, self.update
+                            )  # smoother shadows next frame
                     except Exception as exc:
                         self._gpu_error(exc)
         p = QPainter(self)

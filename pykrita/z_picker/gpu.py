@@ -32,6 +32,9 @@ except ImportError:  # older PyQt5 builds ship sip as a top-level module
     import sip
 
 GL_COLOR_BUFFER_BIT, GL_TRIANGLES, GL_BLEND, GL_ONE = 0x4000, 0x0004, 0x0BE2, 1
+GL_DEPTH_BUFFER_BIT, GL_DEPTH_TEST, GL_R32F, GL_R16F = 0x0100, 0x0B71, 0x822E, 0x822D
+GL_COLOR_ATTACHMENT0 = 0x8CE0
+GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA = 0x8003, 0x8004
 GL_TEXTURE_2D, GL_TEXTURE0, GL_RGBA32F, GL_RGBA16F = 0x0DE1, 0x84C0, 0x8814, 0x881A
 GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_LINEAR = 0x2800, 0x2801, 0x2601
 GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_REPEAT, GL_CLAMP_TO_EDGE = (
@@ -44,8 +47,20 @@ GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_REPEAT, GL_CLAMP_TO_EDGE = (
 SHADER_DIR = Path(__file__).with_name("shaders")
 MESH_DIR = Path(__file__).with_name("meshes")
 # texture units: 0 = GI accumulation, 1 = mesh triangles, 2 = HDRI, 3 = denoiser guide (G-buffer),
-# 4 = mesh normals, 5 = blurred HDRI, 6 = mesh BVH nodes
-ACCUM_UNIT, TRI_UNIT, HDRI_UNIT, GBUF_UNIT, NORMAL_UNIT, BLUR_UNIT, NODE_UNIT = range(7)
+# 4 = mesh normals, 5 = blurred HDRI, 6 = mesh BVH nodes, 7 = the visibility pass's result,
+# 8..10 = the camera rays pass's results (shadow, thickness, ambient occlusion)
+(
+    ACCUM_UNIT,
+    TRI_UNIT,
+    HDRI_UNIT,
+    GBUF_UNIT,
+    NORMAL_UNIT,
+    BLUR_UNIT,
+    NODE_UNIT,
+    VIS_UNIT,
+) = range(8)
+RAYS_UNITS = (8, 9, 10)
+RAYS_SAMPLERS = ("raysShadow", "raysThick", "raysAo")
 # Texels per row of the mesh data textures. OpenGL 3.3 guarantees textures 1024 texels wide and
 # high: up to 349,525 triangles.
 TEX_W = 1024
@@ -62,18 +77,31 @@ def _shader(name):
 # Shader features compiled in only when the material uses them (see scene.glsl): a shader without
 # them needs fewer registers, so more pixels run at once.
 FEATURES = ("TRACED", "COAT", "SHEEN", "FILM", "SSS", "TOON", "WALK")
+# Batches of camera rays (rays.frag) for each preview: the first draws at once, quick but coarse; the
+# rest, one per frame after it while the preview is still, replace it and are averaged.
+RAY_BATCHES = 6
 # Below this roughness the fast renderer traces the shapes' reflections; rougher ones reflect the sky.
 TRACE_ROUGHNESS = 0.3
 
 
-def _fragment(parts, features=()):
-    """A complete fragment shader: version, NOBJ (the object count), TEX_W and each of FEATURES as 1
-    if in `features` else 0, color.glsl, then the shader files `parts`.
-    """
-    header = "#version 330 core\n#define NOBJ %d\n#define TEX_W %d\n" % (
-        len(S.OBJECTS),
-        TEX_W,
+def _header():
+    """The start of every scene shader: version, NOBJ (the object count), TEX_W and TEX_SHIFT (its
+    log2)."""
+    return (
+        "#version 330 core\n#define NOBJ %d\n#define TEX_W %d\n#define TEX_SHIFT %d\n"
+        % (
+            len(S.OBJECTS),
+            TEX_W,
+            TEX_W.bit_length() - 1,
+        )
     )
+
+
+def _fragment(parts, features=()):
+    """A complete fragment shader: _header, each of FEATURES as 1 if in `features` else 0,
+    color.glsl, then the shader files `parts`.
+    """
+    header = _header()
     header += "".join("#define %s %d\n" % (f, f in features) for f in FEATURES)
     return header + "\n".join(_shader(name) for name in ("color.glsl",) + parts)
 
@@ -96,9 +124,9 @@ def _features(p, fast):
         "FILM": p["film"] > 0,
         "SSS": p["sss"] > 0,
         "WALK": (p["glass"] > 0 and p["metallic"] < 1) or p["alpha"] < 1,
+        "TOON": p["toon"] > 0,
     }
     if fast:
-        on["TOON"] = p["toon"] > 0
         on["TRACED"] = any(_traced(p)) or on["COAT"] or on["WALK"]
     return tuple(f for f in FEATURES if on.get(f))
 
@@ -137,6 +165,27 @@ def _texel_texture(path, name):
     tex.setData(QOpenGLTexture.RGBA, QOpenGLTexture.Float32, sip.voidptr(data))
     tex.setMinMagFilters(QOpenGLTexture.Nearest, QOpenGLTexture.Nearest)
     return tex
+
+
+def _oklab_roots(rgb):
+    """The cube roots of the LMS cone responses OKLab is built on, of a linear sRGB colour (see
+    oklabRootsToLinear in color.glsl)."""
+    rows = (
+        (0.4122214708, 0.5363325363, 0.0514459929),
+        (0.2119034982, 0.6806995451, 0.1073969566),
+        (0.0883024619, 0.2817188376, 0.6299787005),
+    )
+    return [max(sum(a * c for a, c in zip(row, rgb)), 0.0) ** (1 / 3) for row in rows]
+
+
+def _lights(p):
+    """(direction towards the light, linear colour * power: 0 if off) of each light."""
+    out = []
+    for n in range(1, S.LIGHT_COUNT + 1):
+        power = p[S.lkey(n, "power")] * p[S.lkey(n, "on")]
+        col = tuple(c * power for c in S.hex_to_linear(p[S.lkey(n, "color")]))
+        out.append((S.light_dir(p[S.lkey(n, "az")], p[S.lkey(n, "el")]), col))
+    return out
 
 
 def _v3(a):
@@ -208,18 +257,32 @@ class GpuScene:
         self.accum, self.gbuf, self.samples = None, None, 0
         self.hdri_prog = None  # prepares HDRIs, compiled when the first one is loaded
         self.hdri = None  # (path, (image, blurred) framebuffers or None if unusable)
+        self.vis_prog = _program(
+            _header() + _shader("visibility.vert"),
+            _header() + _shader("visibility.frag"),
+        )
+        self.vis = None  # (what it shows, framebuffer) of the visibility pass
+        # (framebuffer, (what its ambient occlusion shows, what its shadows show), batches of rays
+        # each holds) of the camera rays pass
+        self.rays = None
         # shape name -> ((triangles, normals, BVH nodes) textures, simplified copy's root node),
         # loaded on first use
         self.meshes = {}
 
     def destroy(self):
         self.vao.destroy()
-        for prog in (*self.programs.values(), self.show_prog, self.hdri_prog):
+        for prog in (
+            *self.programs.values(),
+            self.show_prog,
+            self.hdri_prog,
+            self.vis_prog,
+        ):
             if prog is not None:
                 prog.removeAllShaders()
         self.programs = {}
-        self.accum = self.gbuf = self.hdri = None  # framebuffers free their GL objects
-        for textures, _root in self.meshes.values():
+        # framebuffers free their GL objects
+        self.accum = self.gbuf = self.hdri = self.vis = self.rays = None
+        for textures, _root, _count in self.meshes.values():
             for tex in textures:
                 tex.destroy()
         self.meshes = {}
@@ -233,12 +296,155 @@ class GpuScene:
         """Draw the scene into the viewport (x, y, w, h), in device pixels from the lower-left corner."""
         p = {**S.DEFAULTS, **params}
         self._hdri(p["hdri"])  # before binding: preparing an HDRI draws
-        self.gl.glViewport(x, y, w, h)
+        aa = 2 if p["aa"] else 1
+        # both draw: before binding the program
+        vis = self._visibility(p, w * aa, h * aa)
+        # the albedo view needs no rays
+        rays = (
+            ()
+            if p["flat"]
+            else self._camera_rays(p, albedo_hex, vis, w, h, aa).textures()
+        )
+        gl = self.gl
+        gl.glViewport(x, y, w, h)
         pr = self._program("fast.frag", _features(p, True))
         pr.bind()
         self._scene_uniforms(pr, p, albedo_hex, x, y, w, h)
+        units = (VIS_UNIT, *RAYS_UNITS)
+        for unit, tex in zip(units, (vis.texture(), *rays)):
+            gl.glActiveTexture(GL_TEXTURE0 + unit)
+            gl.glBindTexture(GL_TEXTURE_2D, tex)
         self._fullscreen_triangle()
+        for unit in units:
+            gl.glActiveTexture(GL_TEXTURE0 + unit)
+            gl.glBindTexture(GL_TEXTURE_2D, 0)
+        gl.glActiveTexture(GL_TEXTURE0)  # Qt's default unit
         pr.release()
+
+    def _camera_rays(self, p, albedo_hex, vis, w, h, aa):
+        """A framebuffer with the camera rays pass (rays.frag) for a w x h preview with aa x aa
+        samples per pixel: three textures, aa * w x aa * h. `vis` is the visibility pass's result for
+        it. Ambient occlusion depends on the geometry, the shadows and thickness on the geometry and
+        the lights: each part starts over when what it depends on changes, then gains one more batch
+        of rays per call, averaged in, up to RAY_BATCHES (see rays_pending). Call before binding a
+        program: this draws.
+        """
+        lights = tuple(
+            (direction, any(col), p[S.lkey(i + 1, "shadow")])
+            for i, (direction, col) in enumerate(_lights(p))
+        )
+        # vis[0]: shape, turn, size
+        geometry = (self.vis[0], p["faceted"], p["ground_on"])
+        # wrap: which lights get shadow rays
+        keys = (geometry + (p["ao"] > 0,), geometry + (p["wrap"], p["sss"] > 0, lights))
+        gl = self.gl
+        fbo, old, done = (None, None, None) if self.rays is None else self.rays
+        if fbo is None or (fbo.width(), fbo.height()) != (w * aa, h * aa):
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setInternalTextureFormat(GL_RGBA16F)
+            fbo = QOpenGLFramebufferObject(w * aa, h * aa, fmt)
+            fbo.addColorAttachment(fbo.size(), GL_RGBA16F)
+            fbo.addColorAttachment(fbo.size(), GL_R16F)
+            old = None
+        # batches of rays each part (ambient occlusion, lights) holds
+        done = [
+            d if old is not None and k == o else 0
+            for k, o, d in zip(keys, old or keys, done or (0, 0))
+        ]
+        # the parts to add a batch to now: those with the fewest batches, so the parts catch up and
+        # one draw serves both
+        batch = min(done)
+        parts = [d == batch for d in done]
+        if batch >= RAY_BATCHES:
+            self.rays = (fbo, keys, done)
+            return fbo
+        self.rays = (fbo, keys, [d + 1 if on else d for d, on in zip(done, parts)])
+        fbo.bind()
+        gl.glViewport(0, 0, w * aa, h * aa)
+        pr = self._program("rays.frag", ("SSS",) if p["sss"] > 0 else ())
+        pr.bind()
+        gl.glActiveTexture(GL_TEXTURE0 + VIS_UNIT)
+        gl.glBindTexture(GL_TEXTURE_2D, vis.texture())
+        gl.glActiveTexture(GL_TEXTURE0)
+        # The other part's rays are turned off (no lights, or no ambient occlusion), and only this
+        # part's textures are written.
+        ao_on, lights_on = parts
+        self._scene_uniforms(pr, p, albedo_hex, 0, 0, w, h)
+        pr.setUniformValue("rayBatch", batch)
+        if not lights_on:
+            for i in range(S.LIGHT_COUNT):
+                pr.setUniformValue("lcol[%d]" % i, QVector3D(0.0, 0.0, 0.0))
+        if not ao_on:
+            pr.setUniformValue("aoStrength", 0.0)
+        targets = (lights_on, lights_on, ao_on)
+        gl.glDrawBuffers(
+            3, [GL_COLOR_ATTACHMENT0 + i if on else 0 for i, on in enumerate(targets)]
+        )
+        # Running average of batches 1 on, which replace batch 0 (see rays.frag): the new batch
+        # weighs 1 / (batches so far).
+        if batch > 1:
+            gl.glEnable(GL_BLEND)
+            gl.glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA)
+            gl.glBlendColor(0.0, 0.0, 0.0, 1.0 / batch)
+        self._fullscreen_triangle()
+        gl.glDisable(GL_BLEND)
+        gl.glActiveTexture(GL_TEXTURE0 + VIS_UNIT)
+        gl.glBindTexture(GL_TEXTURE_2D, 0)
+        gl.glActiveTexture(GL_TEXTURE0)
+        pr.release()
+        fbo.release()  # back to the widget's framebuffer
+        return fbo
+
+    def rays_pending(self):
+        """Whether the last draw left the camera rays unfinished: draw again (with the same
+        params) to add another batch."""
+        return self.rays is not None and min(self.rays[2]) < RAY_BATCHES
+
+    def _visibility(self, p, w, h):
+        """A w x h framebuffer holding, per camera sample, which shape triangle it sees (see
+        visibility.frag): the shapes rasterized, so the camera rays need no BVH walk. Redrawn only
+        when the shape, its turn or the size changes. Call before binding a program: this draws.
+        """
+        shape = self._shape(p)
+        key = (shape, p["rotation"], w, h)
+        if self.vis is not None and self.vis[0] == key:
+            return self.vis[1]
+        gl = self.gl
+        fbo = self.vis[1] if self.vis is not None else None
+        if fbo is None or (fbo.width(), fbo.height()) != (w, h):
+            fmt = QOpenGLFramebufferObjectFormat()
+            fmt.setInternalTextureFormat(GL_R32F)  # whole numbers up to 2^24 stay exact
+            fmt.setAttachment(QOpenGLFramebufferObject.Depth)
+            fbo = QOpenGLFramebufferObject(w, h, fmt)
+        self.vis = (key, fbo)
+        textures, _root, count = self._mesh(shape)
+        fbo.bind()
+        gl.glViewport(0, 0, w, h)
+        gl.glClearColor(0.0, 0.0, 0.0, 0.0)
+        gl.glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
+        gl.glEnable(GL_DEPTH_TEST)
+        pr = self.vis_prog
+        pr.bind()
+        textures[0].bind(TRI_UNIT)
+        gl.glActiveTexture(GL_TEXTURE0)
+        pr.setUniformValue("meshTris", TRI_UNIT)
+        pr.setUniformValue("yaw", math.radians(p["rotation"]))
+        pr.setUniformValue("res", QVector2D(w, h))
+        pr.setUniformValue("tanHalf", float(S.TAN_HALF_FOV))
+        for name, vec in zip(
+            ("camPos", "camFwd", "camRight", "camUp"), (S.CAM_POS, *S.camera())
+        ):
+            pr.setUniformValue(name, _v3(vec))
+        self.vao.bind()
+        for i, (c, scale, _) in enumerate(S.OBJECTS):
+            pr.setUniformValue("obj", i)
+            pr.setUniformValue("objPlace", QVector4D(c[0], c[1], c[2], scale))
+            gl.glDrawArrays(GL_TRIANGLES, 0, 3 * count)
+        self.vao.release()
+        gl.glDisable(GL_DEPTH_TEST)
+        pr.release()
+        fbo.release()  # back to the widget's framebuffer
+        return fbo
 
     # ---- global illumination: progressive path tracing
     def gi_reset(self):
@@ -336,8 +542,9 @@ class GpuScene:
         self.vao.release()
 
     def _mesh(self, shape):
-        """((triangles, normals, BVH nodes) textures, root node of the simplified copy) of a shape's
-        mesh (see tools/prep_mesh.py), loaded on first use. Raises if the file is missing or broken.
+        """((triangles, normals, BVH nodes) textures, root node of the simplified copy, triangle
+        count of the full mesh) of a shape's mesh (see tools/prep_mesh.py), loaded on first use.
+        Raises if the file is missing or broken.
         """
         if shape not in self.meshes:
             path = MESH_DIR / (shape + ".npz")
@@ -345,8 +552,18 @@ class GpuScene:
             textures = tuple(
                 _texel_texture(path, name) for name in ("tris", "normals", "nodes")
             )
-            self.meshes[shape] = (textures, int(root))
+            # the full mesh's leaves: the triangle counts of the children of nodes before the root
+            # of the simplified copy (or of all nodes, if the mesh is its own simplified copy)
+            dims, nodes = _npz_array(path, "nodes", "<f4")
+            nodes = memoryview(nodes).cast("f")
+            end = 16 * (int(root) or dims[0] // 4)
+            count = int(sum(nodes[7:end:16]) + sum(nodes[15:end:16]))
+            self.meshes[shape] = (textures, int(root), count)
         return self.meshes[shape]
+
+    @staticmethod
+    def _shape(p):
+        return p["shape"] if p["shape"] in S.SHAPES else S.DEFAULTS["shape"]
 
     def _hdri(self, path):
         """(image, blurred) framebuffers holding an HDRI file, prepared when the path changes; None
@@ -432,6 +649,9 @@ class GpuScene:
         pr.setUniformValue("meshTris", TRI_UNIT)
         pr.setUniformValue("meshNormals", NORMAL_UNIT)
         pr.setUniformValue("meshNodes", NODE_UNIT)
+        pr.setUniformValue("visBuf", VIS_UNIT)
+        for name, unit in zip(RAYS_SAMPLERS, RAYS_UNITS):
+            pr.setUniformValue(name, unit)
         pr.setUniformValue("hdri", HDRI_UNIT)
         pr.setUniformValue("hdriBlur", BLUR_UNIT)
         env = self._hdri(p["hdri"])  # already prepared by draw / gi_step
@@ -445,10 +665,12 @@ class GpuScene:
         pr.setUniformValue("hdriRot", float(p["hdri_rotation"]) / 360.0)
 
     def _shape_uniforms(self, pr, p):
-        shape = p["shape"] if p["shape"] in S.SHAPES else S.DEFAULTS["shape"]
-        textures, proxy_root = self._mesh(shape)
+        textures, proxy_root, _count = self._mesh(self._shape(p))
+        # Not QOpenGLTexture.ResetTextureUnit: Qt restores the unit as GL_TEXTURE0 + GL_TEXTURE0 + u,
+        # an invalid enum
         for unit, tex in zip((TRI_UNIT, NORMAL_UNIT, NODE_UNIT), textures):
-            tex.bind(unit, QOpenGLTexture.ResetTextureUnit)
+            tex.bind(unit)
+        self.gl.glActiveTexture(GL_TEXTURE0)
         pr.setUniformValue("proxyRoot", proxy_root)
         pr.setUniformValue("flatFaces", 1 if p["faceted"] else 0)
         pr.setUniformValue("yaw", math.radians(p["rotation"]))
@@ -467,11 +689,8 @@ class GpuScene:
         self._env_uniforms(pr, p)
         ground_light = [0.0, 0.0, 0.0]
         light_full = [0.0, 0.0, 0.0]
-        for i in range(S.LIGHT_COUNT):
+        for i, (direction, col) in enumerate(_lights(p)):
             n = i + 1
-            power = p[S.lkey(n, "power")] * p[S.lkey(n, "on")]
-            col = [c * power for c in lin(p[S.lkey(n, "color")])]
-            direction = S.light_dir(p[S.lkey(n, "az")], p[S.lkey(n, "el")])
             for k in range(3):
                 ground_light[k] += col[k] * max(direction[1], 0.0) * 0.6
             light_full = [a + b for a, b in zip(light_full, col)]
@@ -494,6 +713,8 @@ class GpuScene:
             ("camUp", up),
             ("skyTop", lin(p["sky_top"])),
             ("skyHor", lin(p["sky_horizon"])),
+            ("skyTopOklab", _oklab_roots(lin(p["sky_top"]))),
+            ("skyHorOklab", _oklab_roots(lin(p["sky_horizon"]))),
             ("gnd", lin(p["ground"])),
             ("groundLight", ground_light),
             ("albedoObj", lin(albedo_hex)),

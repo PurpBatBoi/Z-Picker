@@ -1,6 +1,7 @@
 // Shared scene, lighting and tracing functions. Not a complete shader: gpu.py prepends the #version
-// line, `#define NOBJ` and `#define TEX_W`, then color.glsl, then this, then one of the *.frag entry points.
-out vec4 outColor;
+// line, `#define NOBJ`, `#define TEX_W` and `#define TEX_SHIFT`, then color.glsl, then this, then one
+// of the *.frag entry points.
+layout(location = 0) out vec4 outColor;
 uniform vec2 res;
 uniform float yaw;
 uniform vec3 camPos, camFwd, camRight, camUp;
@@ -9,6 +10,9 @@ uniform float tanHalf;
 // TEX_W texels wide, read with texelFetch. meshTris: 3 texels per triangle (v0, v1 - v0, v2 - v0);
 // meshNormals: 3 per triangle (the smooth normal at each corner); meshNodes: 4 per inner BVH node.
 uniform sampler2D meshTris, meshNormals, meshNodes;
+uniform sampler2D visBuf;  // the visibility pass's result, aaGrid x aaGrid texels per pixel (cameraHit)
+// the camera samples' surfaceRays results (rays.frag): shadow, thickness and ambient occlusion
+uniform sampler2D raysShadow, raysThick, raysAo;
 uniform int proxyRoot;    // root node of the mesh's simplified copy, for shadow and AO rays
 uniform int flatFaces;    // 1 = flat faces: shade with each triangle's own normal
 uniform vec4 objs[NOBJ];  // NOBJ is defined from scene.OBJECTS at compile time
@@ -16,6 +20,7 @@ uniform vec3 L, sunc;                 // light 1 = the sun: drawn in the sky (gr
 uniform vec3 ldir[4], lcol[4];        // per light: direction towards the light, colour * power (0 = off)
 uniform vec3 lopt[4];                 // per light: shadow sharpness (0 = none), specular, rim
 uniform vec3 skyTop, skyHor, gnd, groundLight, albedoObj;
+uniform vec3 skyTopOklab, skyHorOklab;  // the sky colours as OKLab cube roots (oklabRootsToLinear)
 uniform float ambient, fog, flatView, aoStrength;
 // The shapes' material, after Blender's Principled BSDF; albedoObj is its base colour. The
 // features a material doesn't use are compiled out: gpu.py defines COAT, SHEEN, FILM, SSS, TOON
@@ -61,12 +66,15 @@ struct Hit { float t; int kind; vec3 n, ng; };
 // shadePixel: neighbouring pixels and anti-aliasing samples use different rays, so the patterns
 // blend into fine grain instead of repeating as visible steps.
 float jitter = 0.0;
+// Where on its ring of the spiral each surfaceRays ray lies (0..1). rays.frag shifts it, with
+// jitter, for each batch of rays it adds to the camera samples.
+float ringOffset = 0.5;
 
 void basis(vec3 n, out vec3 t1, out vec3 t2) {  // two unit vectors perpendicular to n and each other
     t1 = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
     t2 = cross(n, t1);
 }
-vec4 texel(sampler2D tex, int i) { return texelFetch(tex, ivec2(i % TEX_W, i / TEX_W), 0); }
+vec4 texel(sampler2D tex, int i) { return texelFetch(tex, ivec2(i & (TEX_W - 1), i >> TEX_SHIFT), 0); }
 
 // Distance at which the ray o + d t (inv = 1 / d) enters the box lo..hi, or 1e30 if it misses the box
 // before tmax.
@@ -79,15 +87,16 @@ float boxEntry(vec3 o, vec3 inv, vec3 lo, vec3 hi, float tmax) {
 }
 // Test triangles first .. first + count - 1 against the ray o + d t (Moller-Trumbore). The nearest
 // hit with 1e-5 < t < tmax lowers tmax and sets tri and uv. Returns whether any triangle was hit.
-// cull: only front faces count (det > 0: the ray goes in through the triangle's outward side).
-bool leafHit(vec3 o, vec3 d, int first, int count, bool cull, inout float tmax, inout int tri, inout vec2 uv) {
+// cull: 1 = only front faces count (det > 0: the ray goes in through the triangle's outward side),
+// -1 = only back faces (the ray comes out), 0 = both.
+bool leafHit(vec3 o, vec3 d, int first, int count, int cull, inout float tmax, inout int tri, inout vec2 uv) {
     bool hit = false;
     for (int k = first; k < first + count; k++) {
         vec3 v0 = texel(meshTris, 3 * k).xyz;
         vec3 e1 = texel(meshTris, 3 * k + 1).xyz, e2 = texel(meshTris, 3 * k + 2).xyz;
         vec3 pv = cross(d, e2);
         float det = dot(e1, pv);
-        if (cull ? det < 1e-12 : abs(det) < 1e-12) continue;  // parallel to the triangle, or culled
+        if (cull == 0 ? abs(det) < 1e-12 : det * float(cull) < 1e-12) continue;  // parallel, or culled
         float id = 1.0 / det;
         vec3 tv = o - v0, qv = cross(tv, e1);
         float u = dot(tv, pv) * id, v = dot(d, qv) * id, t = dot(e2, qv) * id;
@@ -99,17 +108,31 @@ bool leafHit(vec3 o, vec3 d, int first, int count, bool cull, inout float tmax, 
     }
     return hit;
 }
+// A shape's surface at distance t: triangle tri at barycentric coordinates uv, its normals turned back
+// to world space (the shapes' frames differ only in place and scale).
+Hit meshHit(float t, int tri, vec2 uv) {
+    float c = cos(yaw), s = sin(yaw);
+    vec3 ng = normalize(cross(texel(meshTris, 3 * tri + 1).xyz, texel(meshTris, 3 * tri + 2).xyz));
+    vec3 n = ng;
+    if (flatFaces == 0)
+        n = normalize(texel(meshNormals, 3 * tri).xyz * (1.0 - uv.x - uv.y)
+                      + texel(meshNormals, 3 * tri + 1).xyz * uv.x + texel(meshNormals, 3 * tri + 2).xyz * uv.y);
+    return Hit(t, 1, vec3(c * n.x - s * n.z, n.y, s * n.x + c * n.z), vec3(c * ng.x - s * ng.z, ng.y, s * ng.x + c * ng.z));
+}
 // The nearest shape the ray o + d t hits for t < tmax (world space, d of unit length). Each object
 // is the mesh moved to objs[i].xyz, scaled by objs[i].w and turned by yaw. The ray is moved into each
 // object's frame in turn and walks the mesh's BVH there: each inner node holds its two children's
 // boxes (4 texels); leaf children are tested at once, inner ones visited nearer first. One loop walks
 // every object, so the compiled shader holds one copy of the walk per call, not one per object.
 // Returns kind 0 and t = tmax if no shape is hit. anyHit: return at the first hit found (shadow rays).
-// proxy: walk the mesh's simplified copy and count only its front faces: for rays that start outside
-// the shapes and need no fine detail (shadows, ambient occlusion, reflections). A ray starting just
-// inside that copy (its surface is not exactly the mesh's) then gets out without hitting it.
+// proxy: walk the mesh's simplified copy instead of the full mesh, for rays that need no fine detail.
+// cull: 0 = every face counts. 1 = front faces only: for rays that start outside the shapes (shadows,
+// ambient occlusion, reflections); one starting just inside the simplified copy (its surface is not
+// exactly the mesh's) gets out without hitting it. -1 = back faces only: for rays that start just
+// inside a shape and need only where they get out (subsurface thickness); one starting just outside
+// the simplified copy passes its front face and still finds the way out.
 // shade: find the normals at the hit (not for anyHit).
-Hit objectsHit(vec3 o, vec3 d, float tmax, bool anyHit, bool proxy, bool shade) {
+Hit objectsHit(vec3 o, vec3 d, float tmax, bool anyHit, bool proxy, int cull, bool shade) {
     float c = cos(yaw), s = sin(yaw);
     Hit h = Hit(tmax, 0, vec3(0.0, 1.0, 0.0), vec3(0.0, 1.0, 0.0));
     vec3 ld = vec3(d.x * c + d.z * s, d.y, -d.x * s + d.z * c);  // direction in the mesh's frame
@@ -133,14 +156,14 @@ Hit objectsHit(vec3 o, vec3 d, float tmax, bool anyHit, bool proxy, bool shade) 
         vec4 r0 = texel(meshNodes, 4 * node + 2), r1 = texel(meshNodes, 4 * node + 3);
         float tl = boxEntry(lo, inv, l0.xyz, l1.xyz, lmax), tr = boxEntry(lo, inv, r0.xyz, r1.xyz, lmax);
         if (tl < 1e29 && l1.w > 0.0) {  // leaf
-            if (leafHit(lo, ld, int(l0.w), int(l1.w), proxy, lmax, tri, uv)) {
+            if (leafHit(lo, ld, int(l0.w), int(l1.w), cull, lmax, tri, uv)) {
                 h.kind = 1;
                 if (anyHit) break;
             }
             tl = 1e30;
         }
         if (tr < 1e29 && r1.w > 0.0) {
-            if (leafHit(lo, ld, int(r0.w), int(r1.w), proxy, lmax, tri, uv)) {
+            if (leafHit(lo, ld, int(r0.w), int(r1.w), cull, lmax, tri, uv)) {
                 h.kind = 1;
                 if (anyHit) break;
             }
@@ -158,45 +181,76 @@ Hit objectsHit(vec3 o, vec3 d, float tmax, bool anyHit, bool proxy, bool shade) 
         if (h.kind == 1) h.t = lmax * objs[min(obj, NOBJ - 1)].w;
         return h;
     }
-    vec3 ng = normalize(cross(texel(meshTris, 3 * tri + 1).xyz, texel(meshTris, 3 * tri + 2).xyz));
-    vec3 n = ng;
-    if (flatFaces == 0)
-        n = normalize(texel(meshNormals, 3 * tri).xyz * (1.0 - uv.x - uv.y)
-                      + texel(meshNormals, 3 * tri + 1).xyz * uv.x + texel(meshNormals, 3 * tri + 2).xyz * uv.y);
-    h.n = vec3(c * n.x - s * n.z, n.y, s * n.x + c * n.z);  // back to world space
-    h.ng = vec3(c * ng.x - s * ng.z, ng.y, s * ng.x + c * ng.z);
-    return h;
+    return meshHit(h.t, tri, uv);
 }
 // Distance along the ray to the ground plane (y = 0), or 1e9 if it misses it or the ground is off.
 float groundHit(vec3 o, vec3 d) { return groundOn == 1 && d.y < -1e-4 ? -o.y / d.y : 1e9; }
 // The first surface along the ray: a shape, the ground or, kind 0, the sky. proxy: see objectsHit.
 Hit traceScene(vec3 o, vec3 d, bool proxy) {
     float tg = groundHit(o, d);
-    Hit h = objectsHit(o, d, tg, false, proxy, true);
+    Hit h = objectsHit(o, d, tg, false, proxy, proxy ? 1 : 0, true);
     if (h.kind == 0 && tg < 1e8) h.kind = 2;  // t = tg, normal straight up
     return h;
+}
+// The camera ray's first surface. The visibility pass (gpu.py) rasterized the shapes, so the camera
+// ray needs no BVH walk: visBuf says which object and triangle cover this sample (frag, in pixels),
+// and the ray is intersected with that triangle alone. No shape there: the ground or the sky.
+Hit cameraHit(vec2 frag, vec3 d) {
+    float tg = groundHit(camPos, d);
+    Hit h = Hit(tg, tg < 1e8 ? 2 : 0, vec3(0.0, 1.0, 0.0), vec3(0.0, 1.0, 0.0));
+    int id = int(texelFetch(visBuf, ivec2(frag * float(aaGrid)), 0).r) - 1;
+    if (id < 0) return h;
+    int obj = id % NOBJ, tri = id / NOBJ;
+    float c = cos(yaw), s = sin(yaw);
+    vec3 v = (camPos - objs[obj].xyz) / objs[obj].w;  // the ray in the object's frame, as objectsHit
+    vec3 o = vec3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c), ld = vec3(d.x * c + d.z * s, d.y, -d.x * s + d.z * c);
+    // Moller-Trumbore without the edge tests: the rasterizer already found the sample inside, up to
+    // rounding, which the clamp of uv absorbs
+    vec3 e1 = texel(meshTris, 3 * tri + 1).xyz, e2 = texel(meshTris, 3 * tri + 2).xyz;
+    vec3 pv = cross(ld, e2), tv = o - texel(meshTris, 3 * tri).xyz, qv = cross(tv, e1);
+    float det = dot(e1, pv);
+    float inv = 1.0 / (abs(det) < 1e-12 ? 1e-12 : det);
+    vec2 uv = max(vec2(dot(tv, pv), dot(ld, qv)) * inv, 0.0);
+    uv /= max(uv.x + uv.y, 1.0);
+    float t = dot(e2, qv) * inv * objs[obj].w;
+    return t > 0.0 && t < tg ? meshHit(t, tri, uv) : h;
+}
+
+// Where a shadow ray toward direction l leaves a surface: just above it, and on the shapes higher at
+// grazing angles. Near the terminator the smooth normal says lit where the mesh's own neighbouring
+// faces block the light, and shadow rays (which walk the simplified copy, front faces only) find the
+// light blocked or not depending on whether the surface lies outside or inside that copy: both draw
+// the faces as jagged dark steps. Convex shapes cannot shadow themselves there anyway. The ground
+// can't shadow itself.
+vec3 shadowOrigin(vec3 pos, vec3 n, vec3 l, bool obj) {
+    float lift = obj ? 0.1 * (1.0 - clamp(abs(dot(n, l)), 0.0, 1.0)) : 0.0;
+    return pos + n * (SURFACE_BIAS + lift);
 }
 
 // Every ray one surface point needs for its direct light, traced in a single loop: the compiler
 // copies the whole BVH walk into each place that traces, so one loop for all of them keeps the shader
 // small and its registers free. In order:
 //   ambient occlusion: `rays` short rays over the hemisphere around n (cosine-weighted); a surface
-//     within AO_RADIUS darkens the point, nearer ones more. ao = the resulting factor.
+//     within AO_RADIUS darkens the point, nearer ones more. ao = the resulting factor, before
+//     aoStrength (its callers apply it).
 //   each light's soft shadow: `rays` shadow rays spread over a cone of radius 1 / softness radians
 //     around the light (a light that size gives this penumbra). sh = share of each light that arrives.
 //   each light's subsurface thickness: how far a ray toward the light travels inside the shape before
-//     it gets out, at most 2. Only where light shines through from behind (n.l < 0.1).
+//     it gets out, at most 2. Only where light shines through from
+//     behind (n.l < 0.1), and only with `shadows`: crossing the whole shape, these rays cost the most.
 // Ray patterns are spirals turned by `jitter`. Lights facing away get no shadow rays: past the
-// diffuse wrap and the subsurface blend nothing uses them.
+// diffuse wrap and the subsurface blend nothing uses them. fine: walk the full mesh, where the
+// simplified copy's coarser shape would show as wrong shadows in small details (the camera's
+// surfaces, once the preview is still: see rays.frag); else its simplified copy.
 const float AO_RADIUS = 0.7;
-void surfaceRays(vec3 pos, vec3 n, bool obj, bool shadows, int rays, out float ao, out vec4 sh, out vec4 thick) {
+void surfaceRays(vec3 pos, vec3 n, bool obj, bool shadows, bool fine, int rays, out float ao, out vec4 sh, out vec4 thick) {
     ivec4 shadowN = ivec4(0), thickN = ivec4(0);
     for (int i = 0; i < 4; i++) {
         if (dot(lcol[i], lcol[i]) <= 0.0) continue;
         float ndl = dot(n, ldir[i]);
         if (shadows && ndl > -max(wrapv, 0.1) && lopt[i].x > 0.0) shadowN[i] = 1.0 / lopt[i].x < 0.01 ? 1 : rays;
 #if SSS
-        if (obj && sssv > 0.0 && ndl < 0.1) thickN[i] = 1;
+        if (shadows && obj && sssv > 0.0 && ndl < 0.1) thickN[i] = 1;
 #endif
     }
     int aoN = aoStrength > 0.0 ? rays : 0;
@@ -225,26 +279,31 @@ void surfaceRays(vec3 pos, vec3 n, bool obj, bool shadows, int rays, out float a
             tmax = 2.0;
         } else {
             basis(axis, t1, t2);
-            float a = jitter + 2.39996 * float(k), r = count > 1 ? sqrt((float(k) + 0.5) / float(count)) : 0.0;
+            float a = jitter + 2.39996 * float(k), r = count > 1 ? sqrt((float(k) + ringOffset) / float(count)) : 0.0;
             if (shadow) {
-                // Lift the shadow ray off the surface more at grazing angles: near the terminator the
-                // smooth normal says lit where the mesh's own neighbouring faces block the light, which
-                // draws the faces as jagged dark steps. Convex shapes cannot shadow themselves there
-                // anyway. The ground can't shadow itself.
-                if (obj) o += n * (0.1 * (1.0 - clamp(abs(dot(n, axis)), 0.0, 1.0)));
+                o = shadowOrigin(pos, n, axis, obj);
                 d = normalize(axis + (t1 * cos(a) + t2 * sin(a)) * r * spread);
             } else {
                 d = (t1 * cos(a) + t2 * sin(a)) * r + n * sqrt(1.0 - r * r);
                 tmax = min(groundHit(o, d), AO_RADIUS);  // the ground occludes too
             }
         }
-        Hit h = objectsHit(o, d, tmax, shadow, j < aoN || shadow, false);
+        Hit h = objectsHit(o, d, tmax, shadow, !fine, j < aoN || shadow ? 1 : -1, false);
         if (j < aoN) occ += 1.0 - h.t / AO_RADIUS;
         else if (shadow) lit[li] += h.kind == 0 ? 1.0 : 0.0;
         else thick[li] = h.t;
     }
-    ao = aoN > 0 ? pow(clamp(1.0 - occ / float(aoN), 0.0, 1.0), aoStrength) : 1.0;
+    ao = aoN > 0 ? clamp(1.0 - occ / float(aoN), 0.0, 1.0) : 1.0;
     sh = mix(vec4(1.0), lit / vec4(max(shadowN, 1)), greaterThan(shadowN, ivec4(0)));
+}
+// The surfaceRays results of the camera sample at frag (in pixels), traced in advance by rays.frag
+// with CAMERA_RAYS rays each (with AA: 4 x 4 samples = 16 per pixel).
+#define CAMERA_RAYS (aaGrid > 1 ? 4 : 8)
+void cameraRays(vec2 frag, out float ao, out vec4 shadow, out vec4 thick) {
+    ivec2 at = ivec2(frag * float(aaGrid));
+    shadow = texelFetch(raysShadow, at, 0);
+    thick = texelFetch(raysThick, at, 0);
+    ao = texelFetch(raysAo, at, 0).r;
 }
 float diffuse(float ndl) { return clamp((ndl + wrapv) / (1.0 + wrapv), 0.0, 1.0); }
 
@@ -252,9 +311,14 @@ float diffuse(float ndl) { return clamp((ndl + wrapv) / (1.0 + wrapv), 0.0, 1.0)
 vec2 hdriUv(vec3 d) {
     return vec2(atan(d.x, d.z) / 6.2831853 + 0.5 + hdriRot, acos(clamp(d.y, -1.0, 1.0)) / 3.14159265);
 }
+const float HORIZON_BAND = 0.2;  // in d.y, the sine of the elevation
 vec3 skyAt(vec3 d) {
     if (hdriOn == 1) return textureLod(hdri, hdriUv(d), 0.0).rgb * hdriStrength;
-    return skyHor + (skyTop - skyHor) * pow(clamp(d.y, 0.0, 1.0), 0.55);
+    // From the horizon colour up to the top colour, blended in OKLab. The horizon colour fades out
+    // gently (no slope at the horizon, so no thin stripe of it) over about HORIZON_BAND of height:
+    // half way at the top of the preview, all top colour from about 25 degrees up.
+    float y = max(d.y, 0.0) / HORIZON_BAND;
+    return oklabRootsToLinear(mix(skyHorOklab, skyTopOklab, 1.0 - exp(-y * y)));
 }
 // Sky light arriving around direction n, for ambient light: the heavily blurred HDRI, or the
 // gradient sky's average colour.
@@ -389,15 +453,21 @@ vec3 toonDirect(vec3 direct) {
 }
 #endif
 
+// The ambient light at a surface facing n, with ambient occlusion factor ao: sky from above, light
+// bounced off the ground from below (no ground: sky all round).
+vec3 ambientLight(vec3 n, float ao) {
+    vec3 bounce = gnd * (groundLight + skyFill(vec3(0.0, 1.0, 0.0)) * 0.5);
+    vec3 hemi = groundOn == 1 ? bounce + (skyFill(n) - bounce) * clamp(n.y * 0.5 + 0.5, 0.0, 1.0) : skyFill(n);
+    return hemi * ambient * ao;
+}
+
 // Direct light from the four lights plus sky/ground ambient (no reflections), in three layers:
 // diffuse = the diffuse light (beneath the reflections); extra = what sits on top of the base
 // reflections but under the coat: specular, sheen, rim and emission; coat = the coat's highlights.
-// rays: per soft shadow and for the ambient occlusion.
+// ao: the ambient occlusion factor (aoStrength applied), amb: the ambient light arriving (see
+// ambientLight), shadow, thick: what surfaceRays found there.
 struct Lit { vec3 diffuse, extra, coat; };
-Lit lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, bool shadows, int rays) {
-    float ao;
-    vec4 shadow, thick;
-    surfaceRays(pos, n, obj, shadows, rays, ao, shadow, thick);
+Lit lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, float ao, vec3 amb, vec4 shadow, vec4 thick) {
     float ndv = clamp(dot(n, v), 1e-4, 1.0);
     vec3 through = shadowThrough();
     vec3 direct = vec3(0.0);  // the lights' diffuse light (toon shading bands this)
@@ -454,10 +524,6 @@ Lit lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, bool shadows, int
 #if TOON
     direct = mix(direct, toonDirect(direct), toon);
 #endif
-    // ambient: sky from above, light bounced off the ground from below (no ground: sky all round)
-    vec3 bounce = gnd * (groundLight + skyFill(vec3(0.0, 1.0, 0.0)) * 0.5);
-    vec3 hemi = groundOn == 1 ? bounce + (skyFill(n) - bounce) * clamp(n.y * 0.5 + 0.5, 0.0, 1.0) : skyFill(n);
-    vec3 amb = hemi * ambient * ao;
 #if SHEEN
     if (obj) o.extra += sheenTint * sheenv * sheenAlbedo(ndv) * amb;
 #endif
@@ -507,6 +573,14 @@ Layers layers(vec3 n, vec3 v, bool obj, bool traceBase) {
     return l;
 }
 
+// Direction of the camera ray through frag (in pixels from the preview's lower-left corner). Also
+// sets jitter for that sample.
+vec3 cameraRay(vec2 frag) {
+    vec2 uv = frag / res * 2.0 - 1.0;
+    jitter = 6.2832 * fract(sin(dot(frag, vec2(12.9898, 78.233))) * 43758.5453);
+    return normalize(camFwd + camRight * (uv.x * res.x / res.y * tanHalf) + camUp * (uv.y * tanHalf));
+}
+
 // One camera sample -> display-referred colour (after exposure and tone mapping, before sRGB).
 // Shades the surface the camera ray hits and then, in the TRACED variant, the surfaces its secondary
 // rays hit: the reflections of the base layer and of the coat, what shows through transmission
@@ -516,9 +590,7 @@ Layers layers(vec3 n, vec3 v, bool obj, bool traceBase) {
 // call of each keeps the shader small and its registers free. GLSL has no recursion: the surfaces
 // that secondary rays hit show the sky in their own reflections and transmission.
 vec3 shadePixel(vec2 frag) {
-    vec2 uv = frag / res * 2.0 - 1.0;
-    vec3 d = normalize(camFwd + camRight * (uv.x * res.x / res.y * tanHalf) + camUp * (uv.y * tanHalf));
-    jitter = 6.2832 * fract(sin(dot(frag, vec2(12.9898, 78.233))) * 43758.5453);
+    vec3 d = cameraRay(frag);
     vec3 col = vec3(0.0);
     // the camera ray's surface, kept for its secondary rays
     vec3 pos0 = camPos, n0 = vec3(0.0, 1.0, 0.0);
@@ -560,7 +632,8 @@ vec3 shadePixel(vec2 frag) {
         float tt = t0;
         Hit h;
         for (int k = 0; k < 5; k++) {
-            h = traceScene(o, rd, j >= 0 && walk == 0);  // secondary rays outside: the simplified copy is enough
+            // secondary rays outside: the simplified copy is enough
+            h = j < 0 ? cameraHit(frag, rd) : traceScene(o, rd, walk == 0);
             if (walk == 0 || h.kind != 1 || k == 4) break;
             // inside the shape, at its far side: out, or (glass, too shallow to get out) reflect inside
             o += rd * h.t;
@@ -581,9 +654,15 @@ vec3 shadePixel(vec2 frag) {
         if (h.kind > 0) {
             bool obj = h.kind == 1;
             vec3 pos = o + rd * h.t, n = h.n, v = -rd;
-            // with AA: 4 rays x 4 samples = 16 per pixel; secondary rays: 1, the many per pixel
-            // average their noise. Shapes seen in reflections have no shadows of their own.
-            Lit lit = lightSurface(pos, n, v, obj ? albedoObj : gnd, obj, j < 0 || !obj, j < 0 ? (aaGrid > 1 ? 4 : 8) : 1);
+            // The camera ray's surface: its rays were traced in advance (rays.frag). Secondary rays
+            // trace 1 per surface, the many per pixel average their noise. Shapes seen in
+            // reflections have no shadows of their own, and no light shining through them.
+            float ao;
+            vec4 shadow, thick;
+            if (j < 0) cameraRays(frag, ao, shadow, thick);
+            else surfaceRays(pos, n, obj, !obj, false, 1, ao, shadow, thick);
+            ao = pow(ao, aoStrength);
+            Lit lit = lightSurface(pos, n, v, obj ? albedoObj : gnd, obj, ao, ambientLight(n, ao), shadow, thick);
 #if TRACED
             bool traced = j < 0 && (obj ? traceObj : traceGround) == 1;
 #else
