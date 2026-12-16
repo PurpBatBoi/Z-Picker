@@ -12,7 +12,6 @@ from pathlib import Path
 from PyQt5.QtGui import (
     QOpenGLFramebufferObject,
     QOpenGLFramebufferObjectFormat,
-    QOpenGLPixelTransferOptions,
     QOpenGLShader,
     QOpenGLShaderProgram,
     QOpenGLTexture,
@@ -44,12 +43,12 @@ GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_REPEAT, GL_CLAMP_TO_EDGE = (
 
 SHADER_DIR = Path(__file__).with_name("shaders")
 MESH_DIR = Path(__file__).with_name("meshes")
-MESH_SHAPE_INDEX = (
-    6  # the shader's shape number for every mesh shape (the bound grid differs)
-)
-# texture units: 0 = GI accumulation, 1 = mesh grid, 2 = HDRI, 3 = denoiser guide (G-buffer),
-# 4 = mesh face normals, 5 = blurred HDRI
-ACCUM_UNIT, MESH_UNIT, HDRI_UNIT, GBUF_UNIT, NORMAL_UNIT, BLUR_UNIT = 0, 1, 2, 3, 4, 5
+# texture units: 0 = GI accumulation, 1 = mesh triangles, 2 = HDRI, 3 = denoiser guide (G-buffer),
+# 4 = mesh normals, 5 = blurred HDRI, 6 = mesh BVH nodes
+ACCUM_UNIT, TRI_UNIT, HDRI_UNIT, GBUF_UNIT, NORMAL_UNIT, BLUR_UNIT, NODE_UNIT = range(7)
+# Texels per row of the mesh data textures. OpenGL 3.3 guarantees textures 1024 texels wide and
+# high: up to 349,525 triangles.
+TEX_W = 1024
 HDRI_WIDTH = 1024  # HDRIs are shrunk to this width: environment lighting needs no more
 HDRI_BLUR = (
     128  # texel size of the blurred HDRI copy used for ambient light (8 x 4 texels)
@@ -60,10 +59,48 @@ def _shader(name):
     return (SHADER_DIR / name).read_text(encoding="utf-8")
 
 
-def _fragment(*parts):
-    """A complete fragment shader: version and NOBJ (the object count), color.glsl, then `parts`."""
-    header = "#version 330 core\n#define NOBJ %d\n" % len(S.OBJECTS)
+# Shader features compiled in only when the material uses them (see scene.glsl): a shader without
+# them needs fewer registers, so more pixels run at once.
+FEATURES = ("TRACED", "COAT", "SHEEN", "FILM", "SSS", "TOON", "WALK")
+# Below this roughness the fast renderer traces the shapes' reflections; rougher ones reflect the sky.
+TRACE_ROUGHNESS = 0.3
+
+
+def _fragment(parts, features=()):
+    """A complete fragment shader: version, NOBJ (the object count), TEX_W and each of FEATURES as 1
+    if in `features` else 0, color.glsl, then the shader files `parts`.
+    """
+    header = "#version 330 core\n#define NOBJ %d\n#define TEX_W %d\n" % (
+        len(S.OBJECTS),
+        TEX_W,
+    )
+    header += "".join("#define %s %d\n" % (f, f in features) for f in FEATURES)
     return header + "\n".join(_shader(name) for name in ("color.glsl",) + parts)
+
+
+def _traced(p):
+    """(shapes, ground): whether the fast renderer traces the base layer's reflections of each."""
+    shapes = (
+        p["metallic"] > 0
+        or p["glass"] > 0
+        or (p["roughness"] < TRACE_ROUGHNESS and p["specular"] > 0)
+    )
+    return shapes, bool(p["ground_on"] and p["ground_reflect"] > 0)
+
+
+def _features(p, fast):
+    """The FEATURES params p needs: for the fast renderer, or else the path tracer."""
+    on = {
+        "COAT": p["coat"] > 0,
+        "SHEEN": p["sheen"] > 0,
+        "FILM": p["film"] > 0,
+        "SSS": p["sss"] > 0,
+        "WALK": (p["glass"] > 0 and p["metallic"] < 1) or p["alpha"] < 1,
+    }
+    if fast:
+        on["TOON"] = p["toon"] > 0
+        on["TRACED"] = any(_traced(p)) or on["COAT"] or on["WALK"]
+    return tuple(f for f in FEATURES if on.get(f))
 
 
 def _npz_array(path, name, descr):
@@ -85,26 +122,25 @@ def _npz_array(path, name, descr):
     return header["shape"], data
 
 
-def _texture3d(shape, fmt, source_format, source_type, data):
-    """Linear-filtered 3D texture from `data` laid out [z, y, x(, channels)] as `shape`."""
-    tex = QOpenGLTexture(QOpenGLTexture.Target3D)
-    tex.setSize(shape[2], shape[1], shape[0])
-    tex.setFormat(fmt)
-    tex.allocateStorage(source_format, source_type)
-    options = QOpenGLPixelTransferOptions()
-    options.setAlignment(1)  # rows are tightly packed whatever the grid size
-    tex.setData(source_format, source_type, sip.voidptr(data), options)
-    tex.setMinMagFilters(QOpenGLTexture.Linear, QOpenGLTexture.Linear)
-    tex.setWrapMode(QOpenGLTexture.ClampToEdge)
+def _texel_texture(path, name):
+    """RGBA float texture holding array `name` of a mesh .npz, one row of the array per texel, TEX_W
+    texels per texture row (the shaders read it with texelFetch)."""
+    shape, data = _npz_array(path, name, "<f4")
+    if len(shape) != 2 or shape[1] != 4:
+        raise ValueError("%s: expected rows of 4 floats, got %r" % (name, shape))
+    rows = -(-shape[0] // TEX_W)
+    data += bytes((rows * TEX_W - shape[0]) * 16)  # fill the last row
+    tex = QOpenGLTexture(QOpenGLTexture.Target2D)
+    tex.setSize(TEX_W, rows)
+    tex.setFormat(QOpenGLTexture.RGBA32F)
+    tex.allocateStorage(QOpenGLTexture.RGBA, QOpenGLTexture.Float32)
+    tex.setData(QOpenGLTexture.RGBA, QOpenGLTexture.Float32, sip.voidptr(data))
+    tex.setMinMagFilters(QOpenGLTexture.Nearest, QOpenGLTexture.Nearest)
     return tex
 
 
 def _v3(a):
     return QVector3D(float(a[0]), float(a[1]), float(a[2]))
-
-
-def _luma(c):
-    return float(0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2])
 
 
 def _functions(ctx):
@@ -151,48 +187,42 @@ class GpuScene:
 
     def __init__(self, ctx):
         self.gl = _functions(ctx)
-        vert = _shader("fullscreen.vert")
-        self.prog = _program(vert, _fragment("scene.glsl", "fast.frag"))
+        # (entry point, features) -> program: compiled on first use, one per feature set
+        self.programs = {}
+        self._program("fast.frag", ())  # raises here if the shaders can't run at all
         self.vao = QOpenGLVertexArrayObject()
         if not self.vao.create():
             raise RuntimeError("vertex array object unavailable")
         # Global illumination is optional: if it can't compile here the fast renderer still works.
+        # pt_prog: the plain path tracer, None if unavailable (gi_step uses the material's variant).
+        vert = _shader("fullscreen.vert")
         self.pt_prog = self.show_prog = self.gbuf_prog = None
         self.pt_error = None
         try:
-            self.pt_prog = _program(vert, _fragment("scene.glsl", "pathtrace.frag"))
-            self.gbuf_prog = _program(vert, _fragment("scene.glsl", "gbuffer.frag"))
-            self.show_prog = _program(vert, _fragment("show.frag"))
+            self.pt_prog = self._program("pathtrace.frag", ())
+            self.gbuf_prog = self._program("gbuffer.frag", ())
+            self.show_prog = _program(vert, _fragment(("show.frag",)))
         except RuntimeError as exc:
             self.pt_error = str(exc)
             print("Z-Picker: global illumination unavailable (%s)" % exc)
         self.accum, self.gbuf, self.samples = None, None, 0
         self.hdri_prog = None  # prepares HDRIs, compiled when the first one is loaded
         self.hdri = None  # (path, (image, blurred) framebuffers or None if unusable)
-        # shape name -> (QOpenGLTexture, half extent), or None if it failed to load
+        # shape name -> ((triangles, normals, BVH nodes) textures, simplified copy's root node),
+        # loaded on first use
         self.meshes = {}
-        # shape name -> 3D texture, None if missing; only while Flat faces is on
-        self.face_normals = {}
 
     def destroy(self):
         self.vao.destroy()
-        for prog in (
-            self.prog,
-            self.pt_prog,
-            self.show_prog,
-            self.gbuf_prog,
-            self.hdri_prog,
-        ):
+        for prog in (*self.programs.values(), self.show_prog, self.hdri_prog):
             if prog is not None:
                 prog.removeAllShaders()
+        self.programs = {}
         self.accum = self.gbuf = self.hdri = None  # framebuffers free their GL objects
-        for entry in self.meshes.values():
-            if entry is not None:
-                entry[0].destroy()
-        for tex in self.face_normals.values():
-            if tex is not None:
+        for textures, _root in self.meshes.values():
+            for tex in textures:
                 tex.destroy()
-        self.meshes, self.face_normals = {}, {}
+        self.meshes = {}
 
     def clear(self, r, g, b):
         self.gl.glClearColor(r, g, b, 1.0)
@@ -204,10 +234,11 @@ class GpuScene:
         p = {**S.DEFAULTS, **params}
         self._hdri(p["hdri"])  # before binding: preparing an HDRI draws
         self.gl.glViewport(x, y, w, h)
-        self.prog.bind()
-        self._scene_uniforms(self.prog, p, albedo_hex, x, y, w, h)
+        pr = self._program("fast.frag", _features(p, True))
+        pr.bind()
+        self._scene_uniforms(pr, p, albedo_hex, x, y, w, h)
         self._fullscreen_triangle()
-        self.prog.release()
+        pr.release()
 
     # ---- global illumination: progressive path tracing
     def gi_reset(self):
@@ -248,7 +279,7 @@ class GpuScene:
             gl.glClear(GL_COLOR_BUFFER_BIT)
         self.accum.bind()
         gl.glViewport(0, 0, w, h)
-        pr = self.pt_prog
+        pr = self._program("pathtrace.frag", _features(p, False))
         pr.bind()
         self._scene_uniforms(pr, p, albedo_hex, 0, 0, w, h)
         pr.setUniformValue("frameNo", int(self.samples))
@@ -290,53 +321,32 @@ class GpuScene:
         pr.release()
 
     # ---- shared
+    def _program(self, entry, features):
+        """The scene shader with entry point `entry` (a .frag file) and `features`, compiled on
+        first use. Raises if it doesn't compile."""
+        key = (entry, features)
+        if key not in self.programs:
+            frag = _fragment(("scene.glsl", entry), features)
+            self.programs[key] = _program(_shader("fullscreen.vert"), frag)
+        return self.programs[key]
+
     def _fullscreen_triangle(self):
         self.vao.bind()
         self.gl.glDrawArrays(GL_TRIANGLES, 0, 3)
         self.vao.release()
 
     def _mesh(self, shape):
-        """(3D texture, half extent) of a mesh shape's distance grid, loaded on first use."""
+        """((triangles, normals, BVH nodes) textures, root node of the simplified copy) of a shape's
+        mesh (see tools/prep_mesh.py), loaded on first use. Raises if the file is missing or broken.
+        """
         if shape not in self.meshes:
-            try:
-                path = MESH_DIR / S.MESH_SHAPES[shape]
-                size, grid = _npz_array(path, "sdf", "<f2")
-                (half,) = struct.unpack("<f", _npz_array(path, "half", "<f4")[1])
-                tex = _texture3d(
-                    size,
-                    QOpenGLTexture.R16F,
-                    QOpenGLTexture.Red,
-                    QOpenGLTexture.Float16,
-                    grid,
-                )
-                self.meshes[shape] = (tex, half)
-            except Exception as exc:  # missing/broken file: draw a sphere instead
-                print(
-                    "Z-Picker: mesh shape %r unavailable (%s), showing a sphere"
-                    % (shape, exc)
-                )
-                self.meshes[shape] = None
+            path = MESH_DIR / (shape + ".npz")
+            (root,) = struct.unpack("<f", _npz_array(path, "proxy_root", "<f4")[1])
+            textures = tuple(
+                _texel_texture(path, name) for name in ("tris", "normals", "nodes")
+            )
+            self.meshes[shape] = (textures, int(root))
         return self.meshes[shape]
-
-    def _face_normals(self, shape):
-        """3D texture of a mesh shape's nearest-face normals (flat shading), loaded on first use."""
-        if shape not in self.face_normals:
-            try:
-                size, grid = _npz_array(
-                    MESH_DIR / S.MESH_SHAPES[shape], "normals", "|i1"
-                )
-                self.face_normals[shape] = _texture3d(
-                    size,
-                    QOpenGLTexture.RGB8_SNorm,
-                    QOpenGLTexture.RGB,
-                    QOpenGLTexture.Int8,
-                    grid,
-                )
-            # e.g. baked before normals were stored: smooth shading
-            except Exception as exc:
-                print("Z-Picker: flat faces unavailable for %r (%s)" % (shape, exc))
-                self.face_normals[shape] = None
-        return self.face_normals[shape]
 
     def _hdri(self, path):
         """(image, blurred) framebuffers holding an HDRI file, prepared when the path changes; None
@@ -419,10 +429,11 @@ class GpuScene:
     def _env_uniforms(self, pr, p):
         # Samplers always get their own units, used or not: samplers of different types left on the
         # same unit (all default to 0) make every draw fail (GL_INVALID_OPERATION).
-        pr.setUniformValue("meshSdf", MESH_UNIT)
+        pr.setUniformValue("meshTris", TRI_UNIT)
+        pr.setUniformValue("meshNormals", NORMAL_UNIT)
+        pr.setUniformValue("meshNodes", NODE_UNIT)
         pr.setUniformValue("hdri", HDRI_UNIT)
         pr.setUniformValue("hdriBlur", BLUR_UNIT)
-        pr.setUniformValue("meshNormals", NORMAL_UNIT)
         env = self._hdri(p["hdri"])  # already prepared by draw / gi_step
         pr.setUniformValue("hdriOn", 0 if env is None else 1)
         if env is not None:
@@ -434,29 +445,13 @@ class GpuScene:
         pr.setUniformValue("hdriRot", float(p["hdri_rotation"]) / 360.0)
 
     def _shape_uniforms(self, pr, p):
-        shape = p["shape"] if p["shape"] in S.SHAPES else "sphere"
-        index, eps = S.SHAPES.index(shape), 1e-3
-        flat = 1 if p["faceted"] and shape not in S.MESH_SHAPES else 0  # meshes: below
-        if shape in S.MESH_SHAPES:
-            mesh = self._mesh(shape)
-            if mesh is None:
-                index = 0
-            else:
-                tex, half = mesh
-                tex.bind(MESH_UNIT, QOpenGLTexture.ResetTextureUnit)
-                pr.setUniformValue("meshHalf", half)
-                index = MESH_SHAPE_INDEX
-                # half a grid cell: smooth normals across cells
-                eps = half / tex.width()
-                faces = self._face_normals(shape) if p["faceted"] else None
-                if faces is not None:
-                    faces.bind(NORMAL_UNIT, QOpenGLTexture.ResetTextureUnit)
-                    flat = 1
-        pr.setUniformValue("flatFaces", flat)
-        pr.setUniformValue("facets", float(max(4, 4 * round(p["facets"] / 4))))
-        pr.setUniformValue("shape", index)
-        pr.setUniformValue("normalEps", eps)
-        pr.setUniformValue("yaw", math.radians(S.shape_yaw(p)))
+        shape = p["shape"] if p["shape"] in S.SHAPES else S.DEFAULTS["shape"]
+        textures, proxy_root = self._mesh(shape)
+        for unit, tex in zip((TRI_UNIT, NORMAL_UNIT, NODE_UNIT), textures):
+            tex.bind(unit, QOpenGLTexture.ResetTextureUnit)
+        pr.setUniformValue("proxyRoot", proxy_root)
+        pr.setUniformValue("flatFaces", 1 if p["faceted"] else 0)
+        pr.setUniformValue("yaw", math.radians(p["rotation"]))
 
     def _tone_uniforms(self, pr, p):
         pr.setUniformValue("expo", float(p["exposure"]))
@@ -471,7 +466,7 @@ class GpuScene:
         self._shape_uniforms(pr, p)
         self._env_uniforms(pr, p)
         ground_light = [0.0, 0.0, 0.0]
-        light_ref = 0.0
+        light_full = [0.0, 0.0, 0.0]
         for i in range(S.LIGHT_COUNT):
             n = i + 1
             power = p[S.lkey(n, "power")] * p[S.lkey(n, "on")]
@@ -479,7 +474,7 @@ class GpuScene:
             direction = S.light_dir(p[S.lkey(n, "az")], p[S.lkey(n, "el")])
             for k in range(3):
                 ground_light[k] += col[k] * max(direction[1], 0.0) * 0.6
-            light_ref += _luma(col)
+            light_full = [a + b for a, b in zip(light_full, col)]
             pr.setUniformValue("ldir[%d]" % i, _v3(direction))
             pr.setUniformValue("lcol[%d]" % i, _v3(col))
             pr.setUniformValue(
@@ -491,10 +486,7 @@ class GpuScene:
             if i == 0:
                 pr.setUniformValue("L", _v3(direction))
                 pr.setUniformValue("sunc", _v3(col))
-        sky_mid = [
-            (a + b) * 0.5 for a, b in zip(lin(p["sky_top"]), lin(p["sky_horizon"]))
-        ]
-        light_ref = max(light_ref + _luma(sky_mid) * p["ambient"], 1e-4)
+        emit = [c * p["emission"] for c in lin(p["emission_color"] or albedo_hex)]
         for name, vec in (
             ("camPos", S.CAM_POS),
             ("camFwd", fwd),
@@ -505,6 +497,12 @@ class GpuScene:
             ("gnd", lin(p["ground"])),
             ("groundLight", ground_light),
             ("albedoObj", lin(albedo_hex)),
+            ("specTint", lin(p["spec_tint"])),
+            ("coatTint", lin(p["coat_tint"])),
+            ("sheenTint", lin(p["sheen_tint"])),
+            ("emitCol", emit),
+            ("toonShadow", lin(p["toon_shadow"])),
+            ("lightFull", light_full),
         ):
             pr.setUniformValue(name, _v3(vec))
         for i, (c, s, _) in enumerate(S.OBJECTS):
@@ -512,27 +510,42 @@ class GpuScene:
         for name, val in (
             ("tanHalf", S.TAN_HALF_FOV),
             ("ambient", p["ambient"]),
+            ("fog", p["fog"]),
+            ("flatView", p["flat"]),
+            ("aoStrength", p["ao"]),
+            ("fogStart", S.fog_start()),
+            ("metal", p["metallic"]),
+            ("rough", p["roughness"]),
+            ("ior", p["ior"]),
+            ("alphav", p["alpha"]),
+            ("diffRough", p["diffuse_rough"]),
             ("wrapv", p["wrap"]),
             ("sssv", p["sss"]),
             ("sssRadius", p["sss_radius"]),
             ("specv", p["specular"]),
-            ("rough", p["roughness"]),
-            ("fog", p["fog"]),
-            ("reflectv", p["reflect"]),
-            ("toon", p["toon"]),
-            ("flatView", p["flat"]),
-            ("aoStrength", p["ao"]),
-            ("fogStart", S.fog_start()),
-            ("lightRef", light_ref),
-            ("emitv", p["emission"]),
-            ("metal", p["metallic"]),
             ("glass", p["glass"]),
-            ("ior", p["ior"]),
             ("glassDensity", p["glass_density"]),
+            ("coatv", p["coat"]),
+            ("coatRough", p["coat_rough"]),
+            ("coatIor", p["coat_ior"]),
+            ("sheenv", p["sheen"]),
+            ("sheenRough", p["sheen_rough"]),
+            ("filmNm", p["film"]),
+            ("filmIor", p["film_ior"]),
+            ("toon", p["toon"]),
+            ("toonSoft", p["toon_soft"]),
+            ("toonPos", p["toon_pos"]),
+            ("toonSpecSize", p["toon_spec_size"]),
+            ("toonSpecHard", p["toon_spec_hard"]),
+            ("toonRim", p["toon_rim"]),
             ("groundReflect", p["ground_reflect"]),
             ("groundRough", p["ground_rough"]),
         ):
             pr.setUniformValue(name, float(val))  # bool/int params coerce to 0.0/1.0
         self._tone_uniforms(pr, p)
         pr.setUniformValue("aaGrid", 2 if p["aa"] else 1)
+        pr.setUniformValue("groundOn", 1 if p["ground_on"] else 0)
+        pr.setUniformValue("thinWall", 1 if p["thin_wall"] else 0)
+        for name, on in zip(("traceObj", "traceGround"), _traced(p)):
+            pr.setUniformValue(name, 1 if on else 0)
         pr.setUniformValue("toonBands", int(round(min(max(p["toon_bands"], 2), 6))))

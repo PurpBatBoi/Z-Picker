@@ -5,11 +5,9 @@ void main() {
     vec2 q = fc;
     float dither = (fract(sin(dot(q, vec2(12.9898, 78.233))) * 43758.5453)
                   + fract(sin(dot(q, vec2(39.3468, 11.1353))) * 24634.6345) - 1.0) / 255.0;
-    if (aaGrid <= 1) {
-        outColor = vec4(toSrgb(shadePixel(fc)) + dither, 1.0);
-        return;
-    }
-    vec3 acc = vec3(0.0);  // average in display space so edges blend the way they look
+    // aaGrid x aaGrid samples (1 = the pixel centre), averaged in display space so edges blend the way
+    // they look. One call site: the compiler copies all of shadePixel into every place that calls it.
+    vec3 acc = vec3(0.0);
     for (int i = 0; i < aaGrid; i++)
         for (int j = 0; j < aaGrid; j++)
             acc += toSrgb(shadePixel(fc + (vec2(i, j) + 0.5) / float(aaGrid) - 0.5));

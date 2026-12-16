@@ -15,10 +15,6 @@ uint pcg() {
     return (w >> 22u) ^ w;
 }
 float rnd() { return float(pcg()) * (1.0 / 4294967296.0); }
-void basis(vec3 n, out vec3 t1, out vec3 t2) {
-    t1 = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
-    t2 = cross(n, t1);
-}
 vec3 cosineDir(vec3 n) {  // cosine-weighted hemisphere sample: ideal for diffuse bounces
     vec3 t1, t2;
     basis(n, t1, t2);
@@ -32,16 +28,9 @@ vec3 coneDir(vec3 axis, float spread) {  // random direction within a small cone
     float phi = 6.2831853 * rnd(), r = sqrt(rnd()) * spread;
     return normalize(axis + (t1 * cos(phi) + t2 * sin(phi)) * r);
 }
-// Shadow ray; softness comes from jittering the light direction. Glass shapes let tinted light through.
+// Shadow ray; softness comes from jittering the light direction. See-through shapes let (tinted) light through.
 vec3 visible(vec3 p, vec3 dir) {
-    float t = 0.02;
-    for (int i = 0; i < 64; i++) {
-        float h = objects(p + dir * t);
-        if (h < 0.0005) return glassShadow();
-        t += h;
-        if (t > 25.0) break;
-    }
-    return vec3(1.0);
+    return objectsHit(p, dir, 1e9, true, true, false).kind == 1 ? shadowThrough() : vec3(1.0);
 }
 vec3 sphereDir() {  // uniform random direction
     float z = 2.0 * rnd() - 1.0, r = sqrt(max(1.0 - z * z, 0.0)), phi = 6.2831853 * rnd();
@@ -64,19 +53,23 @@ bool randomWalk(inout vec3 p, vec3 n, vec3 alb, inout vec3 thr, out vec3 nOut) {
     vec3 d = cosineDir(-n);
     p -= n * 0.005;
     nOut = n;
-    for (int k = 0; k < 128; k++) {
+    // After 128 events (bright colours scatter long) the walk leaves straight on, losing what is
+    // absorbed on the way: slightly bright (~3%) where dropping it was ~7% dark. One trace call for
+    // both: the compiler copies the whole BVH walk into every place that calls it.
+    for (int k = 0; k <= 128; k++) {
         float u = rnd();
         float st = u < 1.0 / 3.0 ? sigmaT.r : (u < 2.0 / 3.0 ? sigmaT.g : sigmaT.b);
-        float s = -log(max(1.0 - rnd(), 1e-7)) / st;
-        float exitT = traceInside(p, d, s);
-        if (exitT < s) {  // reached the surface first
-            vec3 tr = exp(-sigmaT * exitT);
-            thr *= tr / dot(tr, vec3(1.0 / 3.0));
-            p += d * exitT;
-            nOut = normalAt(p);
+        float s = k < 128 ? -log(max(1.0 - rnd(), 1e-7)) / st : 1e3;
+        Hit h = objectsHit(p, d, s, false, false, true);
+        if (h.kind == 1) {  // reached the surface first
+            vec3 tr = exp(-(k < 128 ? sigmaT : sigmaT - sigmaS) * h.t);
+            thr *= k < 128 ? tr / dot(tr, vec3(1.0 / 3.0)) : tr;
+            p += d * h.t;
+            nOut = h.n;
             p += nOut * 0.01;
             return true;
         }
+        if (k == 128) break;  // no surface ahead (a mesh with holes)
         vec3 tr = exp(-sigmaT * s);
         thr *= sigmaS * tr / dot(sigmaT * tr, vec3(1.0 / 3.0));
         p += d * s;
@@ -87,15 +80,7 @@ bool randomWalk(inout vec3 p, vec3 n, vec3 alb, inout vec3 thr, out vec3 nOut) {
             thr /= keep * 10.0;
         }
     }
-    // Still inside after 128 events (bright colours scatter long): leave toward the nearest surface,
-    // losing what is absorbed on the way. Slightly bright (~3%) where dropping the walk was ~7% dark.
-    vec3 g = normalAt(p);  // inside, the distance gradient points at the nearest surface
-    float dist = traceInside(p, g, 1e3);
-    thr *= exp(-(sigmaT - sigmaS) * dist);
-    p += g * dist;
-    nOut = normalAt(p);
-    p += nOut * 0.01;
-    return true;
+    return false;
 }
 vec3 glossyDir(vec3 r, vec3 n, float rgh) {  // mirror direction r blurred by roughness, kept above n
     vec3 d = coneDir(r, rgh * rgh);
@@ -114,62 +99,107 @@ vec3 tracePath(vec2 frag) {
     }
     vec3 rad = vec3(0.0), thr = vec3(1.0);
     float fade0 = 0.0;
+    // Only mirror-like bounces (reflections, glass, see-through) so far: the sky shows as itself, as
+    // in the fast renderer's reflections. After a diffuse bounce it lights the scene, scaled by
+    // "Ambient light". Passes through a transparent share don't count as bounces (at most 4 of them).
+    bool specular = true;
+    int passes = 0;
+    // After a diffuse bounce the simplified meshes are detailed enough, unless rays can be inside a
+    // see-through shape, where they must hit its far side's back faces.
+    bool proxyOk = alphav >= 1.0 && (thinWall == 0 || glass <= 0.0);
     for (int b = 0; b < bounces; b++) {
-        int kind;
-        float t = traceScene(o, d, kind);
-        if (kind == 0) {  // the sky lights the scene; "Ambient light" scales how strongly
-            rad += thr * (b == 0 ? skyWithSun(d) : skyAt(d) * ambient);
+        Hit h = traceScene(o, d, proxyOk && !specular);
+        if (h.kind == 0) {
+            rad += thr * (b == 0 ? skyWithSun(d) : skyAt(d) * (specular ? 1.0 : ambient));
             break;
         }
-        vec3 n, alb;
-        vec3 pos = surfaceAt(o + d * t, kind, n, alb);
-        bool obj = kind == 1;
-        if (b == 0) fade0 = fogFade(t, obj);
+        bool obj = h.kind == 1;
+        vec3 n = h.n, alb = obj ? albedoObj : gnd;
+        vec3 pos = o + d * h.t;
+        if (b == 0) fade0 = fogFade(h.t, obj);
+        if (dot(n, d) > 0.0) n = -n;  // the far side of a see-through shape, seen from inside
+        if (obj && alphav < 1.0 && rnd() >= alphav) {  // the transparent share: straight on
+            o = pos + d * SURFACE_BIAS;
+            if (passes++ < 4) b--;
+            continue;
+        }
         vec3 v = -d;
         float ndv = clamp(dot(n, v), 1e-4, 1.0);
         float rgh = obj ? rough : groundRough;
-        vec3 f0 = baseF0(alb, obj);
         // same reflection share as the fast renderer
-        vec3 refl = envReflectance(f0, ndv, rgh, obj ? 1.0 : groundReflect);
-        float kd = obj ? (1.0 - metal) * (1.0 - glass) : 1.0;  // diffuse share: none for metal/glass
-        if (obj) rad += thr * alb * emitv;  // glowing shapes light the scene through the bounces
-        vec3 start = pos + n * surfaceBias();
+        vec3 refl = envShare(surfaceFresnel(1.0, obj), surfaceFresnel(ndv, obj), ndv, rgh);
+        float trans = obj ? glass * (1.0 - metal) : 0.0;
+        float kd = obj ? (1.0 - metal) * (1.0 - glass) : 1.0;  // diffuse share
+#if SSS
+        float sss = obj ? sssv : 0.0;
+#else
+        float sss = 0.0;
+#endif
+        vec3 under = vec3(1.0);  // what the coat lets through
+#if COAT
+        if (obj) under = coatThrough(ndv);
+#endif
+        if (obj) rad += thr * under * emitCol;  // glowing shapes light the scene through the bounces
+        vec3 start = pos + n * SURFACE_BIAS;
         vec3 direct = vec3(0.0);
         for (int i = 0; i < 4; i++) {
             if (dot(lcol[i], lcol[i]) <= 0.0) continue;
             // Every light casts ray-traced shadows. Its size (the cone its rays come from) sets the
             // penumbra: a point light gives a hard shadow, a large light a soft one.
             vec3 Ld = coneDir(ldir[i], lsize[i]);
-            float ndl = dot(n, Ld);
+            float ndl = dot(n, Ld), nl = clamp(ndl, 0.0, 1.0);
             vec3 vis = ndl > -wrapv ? visible(start, Ld) : vec3(0.0);
+            float on = obj && diffRough > 0.0 ? orenNayar(Ld, v, ndl, ndv) : 1.0;
             // diffuse; subsurface light is gathered where the random walk comes out instead
-            direct += alb * lcol[i] * diffuse(ndl) * vis * kd * (1.0 - refl) * (obj ? 1.0 - sssv : 1.0);
+            vec3 lit = alb * diffuse(ndl) * on * kd * (1.0 - refl) * (1.0 - sss);
             if (obj) {
-                direct += (alb * 0.5 + 0.5) * lcol[i] * lopt[i].z * pow(1.0 - ndv, 2.5) * clamp(ndl, 0.0, 1.0) * vis;
+                lit += (alb * 0.5 + 0.5) * lopt[i].z * pow(1.0 - ndv, 2.5) * nl;
                 vec3 h = normalize(Ld + v);
-                float g = ggx(clamp(ndl, 0.0, 1.0), ndv, clamp(dot(n, h), 0.0, 1.0), rough);
-                direct += lcol[i] * schlick(f0, dot(v, h)) * g * vis * lopt[i].y;
+                float ndh = clamp(dot(n, h), 0.0, 1.0), vdh = dot(v, h);
+                lit += baseFresnel(vdh) * ggx(nl, ndv, ndh, rough) * lopt[i].y;
+#if SHEEN
+                lit += sheenTint * (sheenv * sheenLobe(nl, ndv, ndh));
+#endif
+                lit *= under;
+#if COAT
+                lit += coatv * schlick1(f0Of(coatIor), vdh) * ggx(nl, ndv, ndh, coatRough) * lopt[i].y;
+#endif
             }
+            direct += lcol[i] * lit * vis;
         }
         rad += thr * direct;
-        if (obj && rnd() < glass) {
-            // Glass: reflect or refract by Fresnel. Inside, the ray bounces until it can get out
-            // (total internal reflection), tinted by the distance it travels.
-            float F0 = glassF0();
-            if (rnd() < schlick(vec3(F0), ndv).x) {
+        o = start;
+#if COAT
+        if (obj && coatv > 0.0) {  // the coat reflects its share; the rest goes on, tinted, beneath it
+            if (rnd() < coatv * schlick1(f0Of(coatIor), ndv)) {
+                d = glossyDir(reflect(d, n), n, coatRough);
+                continue;
+            }
+            thr *= mix(vec3(1.0), coatTint, coatv);
+        }
+#endif
+        if (obj && rnd() < trans) {
+            // Transmission: reflect or refract by Fresnel. Inside, the ray bounces until it can get
+            // out (total internal reflection), tinted by the distance it travels. A thin wall lets
+            // the light through unbent, tinted at each wall.
+            if (rnd() < dielectricFresnel(ndv)) {
+                thr *= specTint;
                 d = glossyDir(reflect(d, n), n, rgh);
-                o = start;
+            } else if (thinWall == 1) {
+                thr *= sqrt(thinTint());
+                o = pos - n * SURFACE_BIAS;
             } else {
                 vec3 rd = coneDir(refract(d, n, 1.0 / ior), rgh * rgh);  // rough glass: frosted
                 if (dot(rd, n) >= 0.0) rd = refract(d, n, 1.0 / ior);
                 vec3 p = pos - n * 0.005;
                 for (int k = 0; k < 6; k++) {
-                    float s = traceInside(p, rd, 1e3);
-                    p += rd * s;
-                    thr *= glassTint(s);
-                    vec3 nOut = normalAt(p);
+                    Hit hi = objectsHit(p, rd, 1e3, false, false, true);
+                    if (hi.kind == 0) break;  // no surface ahead (a mesh with holes): leave as is
+                    p += rd * hi.t;
+                    thr *= glassTint(hi.t);
+                    vec3 nOut = hi.n;
                     vec3 outD = refract(rd, -nOut, ior);
-                    if (dot(outD, outD) == 0.0 || rnd() < schlick(vec3(F0), dot(outD, nOut)).x) {
+                    if (dot(outD, outD) == 0.0 || rnd() < dielectricFresnel(dot(outD, nOut))) {
                         rd = reflect(rd, -nOut);  // stays inside
                         p -= nOut * 0.005;
                         continue;
@@ -184,13 +214,13 @@ vec3 tracePath(vec2 frag) {
         } else {
             // Opaque: a mirror bounce for the reflected share, otherwise diffuse (colour bleeding).
             float pm = clamp((refl.r + refl.g + refl.b) / 3.0, 0.0, 1.0);
-            o = start;
             if (rnd() < pm) {
                 thr *= refl / pm;  // tinted for metals
                 d = glossyDir(reflect(d, n), n, rgh);
             } else {
-                thr *= (obj ? 1.0 - metal : 1.0) * (1.0 - refl) / (1.0 - pm);
-                if (obj && rnd() < sssv) {  // subsurface: the walk gives the colour
+                specular = false;
+                thr *= (obj ? (1.0 - metal) / (1.0 - trans) : 1.0) * (1.0 - refl) / (1.0 - pm);
+                if (obj && rnd() < sss) {  // subsurface: the walk gives the colour
                     vec3 nOut;
                     o = pos;
                     if (!randomWalk(o, n, alb, thr, nOut)) break;

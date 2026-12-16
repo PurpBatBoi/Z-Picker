@@ -1,180 +1,250 @@
-// Shared scene, lighting and tracing functions. Not a complete shader: gpu.py prepends
-// the #version line and `#define NOBJ`, then color.glsl, then this, then one of the *.frag entry points.
+// Shared scene, lighting and tracing functions. Not a complete shader: gpu.py prepends the #version
+// line, `#define NOBJ` and `#define TEX_W`, then color.glsl, then this, then one of the *.frag entry points.
 out vec4 outColor;
 uniform vec2 res;
-uniform int shape;
 uniform float yaw;
 uniform vec3 camPos, camFwd, camRight, camUp;
 uniform float tanHalf;
-uniform sampler3D meshSdf;  // mesh shapes (shape 6): signed distance grid over the cube [-meshHalf, meshHalf]^3
-uniform float meshHalf;
-uniform sampler3D meshNormals;  // mesh shapes: nearest triangle's normal (local space), for flat faces
-uniform int flatFaces;          // 1 = flat faces: meshes use those face normals, built-in shapes facets
-uniform float facets;           // built-in shapes' flat faces: cells around (a multiple of 4)
-uniform float normalEps;    // normal estimate step: larger for mesh shapes to smooth over grid cells
+// The shape: a triangle mesh in its own frame, packed by tools/prep_mesh.py into float textures
+// TEX_W texels wide, read with texelFetch. meshTris: 3 texels per triangle (v0, v1 - v0, v2 - v0);
+// meshNormals: 3 per triangle (the smooth normal at each corner); meshNodes: 4 per inner BVH node.
+uniform sampler2D meshTris, meshNormals, meshNodes;
+uniform int proxyRoot;    // root node of the mesh's simplified copy, for shadow and AO rays
+uniform int flatFaces;    // 1 = flat faces: shade with each triangle's own normal
 uniform vec4 objs[NOBJ];  // NOBJ is defined from scene.OBJECTS at compile time
 uniform vec3 L, sunc;                 // light 1 = the sun: drawn in the sky (gradient sky only)
 uniform vec3 ldir[4], lcol[4];        // per light: direction towards the light, colour * power (0 = off)
 uniform vec3 lopt[4];                 // per light: shadow sharpness (0 = none), specular, rim
 uniform vec3 skyTop, skyHor, gnd, groundLight, albedoObj;
-uniform float ambient, wrapv, specv, rough, fog, reflectv, toon, flatView, aoStrength;
-uniform float emitv;                  // emission: the shapes glow in their own colour
-uniform float sssv, sssRadius;      // subsurface scattering: amount, how far light travels inside
-uniform float metal;                  // metallic: no diffuse, reflections in the shape's colour
-uniform float glass, ior, glassDensity;  // transparency, index of refraction, colour depth
+uniform float ambient, fog, flatView, aoStrength;
+// The shapes' material, after Blender's Principled BSDF; albedoObj is its base colour. The
+// features a material doesn't use are compiled out: gpu.py defines COAT, SHEEN, FILM, SSS, TOON
+// and WALK (transmission or alpha) as 1 only when they are on.
+uniform float metal, rough, ior;   // metallic, roughness, index of refraction
+uniform float alphav;              // 1 = opaque, 0 = invisible (see-through without bending light)
+uniform int thinWall;              // 1 = transmission through a thin shell: no bending
+uniform float diffRough, wrapv;    // Oren-Nayar roughness of the diffuse light; soft wrap past the terminator
+uniform float sssv, sssRadius;     // subsurface scattering: weight, how far light travels inside
+uniform float specv;               // specular IOR level: 0.5 = the IOR's own reflectance
+uniform vec3 specTint;             // colour of dielectric reflections; edge colour of metals
+uniform float glass, glassDensity; // transmission weight, how deep the base colour gets inside
+uniform float coatv, coatRough, coatIor;
+uniform vec3 coatTint;
+uniform float sheenv, sheenRough;
+uniform vec3 sheenTint;
+uniform vec3 emitCol;              // emission colour times strength
+uniform float filmNm, filmIor;     // thin film thickness (nanometres, 0 = none) and IOR
+// Toon shading: the lights' direct diffuse light in toonBands flat tones; ambient light stays smooth.
+uniform float toon, toonSoft, toonPos, toonSpecSize, toonSpecHard, toonRim;
+uniform int toonBands;             // 2..6
+uniform vec3 toonShadow;           // the deepest tone, as a share of full light
+uniform vec3 lightFull;            // the light on a surface facing every light at once (the tones' reference)
 uniform sampler2D hdri, hdriBlur;     // environment image (equirectangular) and a blurred copy, when hdriOn == 1
 uniform int hdriOn;
 uniform float hdriStrength, hdriRot;  // brightness, turn (fraction of a circle)
 uniform float groundReflect, groundRough;
+uniform int groundOn;    // 1 = the ground plane is there
+// The fast renderer traces reflection rays for the shapes' base layer / for the ground (TRACED
+// variant only); otherwise they reflect the sky alone.
+uniform int traceObj, traceGround;
 uniform float fogStart;  // camera distance where depth fog begins
-uniform float lightRef;  // brightness of a surface lit by everything (toon tone reference)
 uniform vec2 origin;     // window position of the preview's lower-left corner
 uniform int aaGrid;     // supersamples per axis: 1 = no anti-aliasing
-uniform int toonBands;  // 2..6
 
-// Square pyramid, base edge 1.7 on y = -1, apex at y = 1. Inigo Quilez's
-// formula plus the distance to the base square, which his version leaves out.
-float pyramid(vec3 q) {
-    const float s = 1.7, h = 2.0 / s, m2 = h * h + 0.25;
-    vec3 p = vec3(abs(q.x), q.y + 1.0, abs(q.z)) / s;
-    p.xz = vec2(max(p.x, p.z), min(p.x, p.z)) - 0.5;
-    vec3 f = vec3(p.z, h * p.y - 0.5 * p.x, h * p.x + 0.5 * p.y);
-    float k = max(-f.x, 0.0);
-    float t = clamp((f.y - 0.5 * p.z) / (m2 + 0.25), 0.0, 1.0);
-    float a = m2 * (f.x + k) * (f.x + k) + f.y * f.y;
-    float b = m2 * (f.x + 0.5 * t) * (f.x + 0.5 * t) + (f.y - m2 * t) * (f.y - m2 * t);
-    float d2 = min(f.y, -f.x * m2 - f.y * 0.5) > 0.0 ? 0.0 : min(a, b);
-    float faces = sqrt((d2 + f.z * f.z) / m2);
-    float base = length(vec3(max(p.x, 0.0), p.y, max(p.z, 0.0)));
-    return min(faces, base) * sign(max(f.z, -p.y)) * s;
+const float SURFACE_BIAS = 0.002;  // how far rays leaving a surface start above it
+
+// What a ray hit: kind 0 = nothing (the sky), 1 = a shape, 2 = the ground; t = its distance.
+// n = the shading normal, ng = the triangle's own normal; both point out of the shape, in world space.
+struct Hit { float t; int kind; vec3 n, ng; };
+
+// Per-sample turn of the fast renderer's ray patterns (shadows, AO, glossy reflections), set in
+// shadePixel: neighbouring pixels and anti-aliasing samples use different rays, so the patterns
+// blend into fine grain instead of repeating as visible steps.
+float jitter = 0.0;
+
+void basis(vec3 n, out vec3 t1, out vec3 t2) {  // two unit vectors perpendicular to n and each other
+    t1 = normalize(cross(n, abs(n.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
+    t2 = cross(n, t1);
 }
-// Smooth cubic B-spline sample of the mesh grid from 8 trilinear fetches (Sigg & Hadwiger). Its
-// gradient is continuous across grid cells, where trilinear's jumps: normals taken from trilinear
-// samples show the grid as ripples and steps on flat planes.
-float meshCubic(vec3 uv) {
-    vec3 size = vec3(textureSize(meshSdf, 0));
-    vec3 x = uv * size - 0.5, i = floor(x), f = x - i;
-    vec3 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
-    vec3 w1 = (3.0 * f * f * f - 6.0 * f * f + 4.0) / 6.0;
-    vec3 w3 = f * f * f / 6.0;
-    vec3 w2 = 1.0 - w0 - w1 - w3;
-    vec3 g0 = w0 + w1, g1 = w2 + w3;
-    vec3 h0 = (i - 0.5 + w1 / g0) / size, h1 = (i + 1.5 + w3 / g1) / size;
-    // textureLod: no implicit derivatives, which are undefined inside the ray-marching loops
-    float a = mix(textureLod(meshSdf, vec3(h1.x, h1.y, h1.z), 0.0).r, textureLod(meshSdf, vec3(h0.x, h1.y, h1.z), 0.0).r, g0.x);
-    float b = mix(textureLod(meshSdf, vec3(h1.x, h0.y, h1.z), 0.0).r, textureLod(meshSdf, vec3(h0.x, h0.y, h1.z), 0.0).r, g0.x);
-    float c = mix(textureLod(meshSdf, vec3(h1.x, h1.y, h0.z), 0.0).r, textureLod(meshSdf, vec3(h0.x, h1.y, h0.z), 0.0).r, g0.x);
-    float d = mix(textureLod(meshSdf, vec3(h1.x, h0.y, h0.z), 0.0).r, textureLod(meshSdf, vec3(h0.x, h0.y, h0.z), 0.0).r, g0.x);
-    return mix(mix(a, b, g0.y), mix(c, d, g0.y), g0.z);
+vec4 texel(sampler2D tex, int i) { return texelFetch(tex, ivec2(i % TEX_W, i / TEX_W), 0); }
+
+// Distance at which the ray o + d t (inv = 1 / d) enters the box lo..hi, or 1e30 if it misses the box
+// before tmax.
+float boxEntry(vec3 o, vec3 inv, vec3 lo, vec3 hi, float tmax) {
+    vec3 a = (lo - o) * inv, b = (hi - o) * inv;
+    vec3 lo3 = min(a, b), hi3 = max(a, b);
+    float t0 = max(max(lo3.x, lo3.y), max(lo3.z, 0.0));
+    float t1 = min(min(hi3.x, hi3.y), min(hi3.z, tmax));
+    return t0 <= t1 ? t0 : 1e30;
 }
-bool smoothMesh = false;  // set while estimating normals: cubic samples there, trilinear for marching
-// Baked mesh: grid sample. Outside the grid, a lower bound that meets the sample at its edge.
-float meshShape(vec3 q) {
-    vec3 c = clamp(q, -meshHalf * 0.995, meshHalf * 0.995);
-    float outside = length(q - c);
-    vec3 uv = c / (2.0 * meshHalf) + 0.5;
-    float d = smoothMesh ? meshCubic(uv) : textureLod(meshSdf, uv, 0.0).r;
-    return max(d - outside, outside);
-}
-float shp(vec3 q) {
-    if (shape == 5) return pyramid(q);
-    if (shape == 6) return meshShape(q);
-    if (shape == 1) return (length(q / vec3(0.8, 1.0, 0.8)) - 1.0) * 0.8;
-    if (shape == 2) { vec3 b = abs(q) - 0.8; return length(max(b, 0.0)) + min(max(b.x, max(b.y, b.z)), 0.0) - 0.2; }
-    if (shape == 3) {
-        vec2 d = vec2(length(q.xz) - 0.75, abs(q.y) - 0.85);
-        return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)) - 0.15;
+// Test triangles first .. first + count - 1 against the ray o + d t (Moller-Trumbore). The nearest
+// hit with 1e-5 < t < tmax lowers tmax and sets tri and uv. Returns whether any triangle was hit.
+// cull: only front faces count (det > 0: the ray goes in through the triangle's outward side).
+bool leafHit(vec3 o, vec3 d, int first, int count, bool cull, inout float tmax, inout int tri, inout vec2 uv) {
+    bool hit = false;
+    for (int k = first; k < first + count; k++) {
+        vec3 v0 = texel(meshTris, 3 * k).xyz;
+        vec3 e1 = texel(meshTris, 3 * k + 1).xyz, e2 = texel(meshTris, 3 * k + 2).xyz;
+        vec3 pv = cross(d, e2);
+        float det = dot(e1, pv);
+        if (cull ? det < 1e-12 : abs(det) < 1e-12) continue;  // parallel to the triangle, or culled
+        float id = 1.0 / det;
+        vec3 tv = o - v0, qv = cross(tv, e1);
+        float u = dot(tv, pv) * id, v = dot(d, qv) * id, t = dot(e2, qv) * id;
+        if (u < 0.0 || v < 0.0 || u + v > 1.0 || t <= 1e-5 || t >= tmax) continue;
+        tmax = t;
+        tri = k;
+        uv = vec2(u, v);
+        hit = true;
     }
-    if (shape == 4) return length(vec2(length(q.xy) - 0.68, q.z)) - 0.32;
-    return length(q) - 1.0;
+    return hit;
 }
-float objects(vec3 p) {
-    float c = cos(yaw), s = sin(yaw), d = 1e9;
-    for (int i = 0; i < NOBJ; i++) {
-        vec3 v = (p - objs[i].xyz) / objs[i].w;
-        d = min(d, shp(vec3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)) * objs[i].w);
-    }
-    return d;
-}
-float sceneAll(vec3 p) { return min(objects(p), p.y); }
-// Flat shading for mesh shapes: the baked normal of the nearest triangle at p, turned to world space.
-// Returns vec3(0) where the grid has no clear normal (opposite faces blend in thin parts).
-vec3 meshFaceNormal(vec3 p) {
-    float c = cos(yaw), s = sin(yaw), best = 1e9;
-    vec3 q = vec3(0.0);
-    for (int i = 0; i < NOBJ; i++) {  // the nearest shape's local position
-        vec3 v = (p - objs[i].xyz) / objs[i].w;
-        if (dot(v, v) < best) { best = dot(v, v); q = vec3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c); }
-    }
-    vec3 uv = clamp(q, -meshHalf * 0.995, meshHalf * 0.995) / (2.0 * meshHalf) + 0.5;
-    vec3 nl = textureLod(meshNormals, uv, 0.0).xyz;
-    if (dot(nl, nl) < 0.04) return vec3(0.0);
-    return normalize(vec3(c * nl.x - s * nl.z, nl.y, s * nl.x + c * nl.z));
-}
-// Flat faces for the built-in shapes: snap the normal to the centre of its cell on a latitude-longitude
-// grid in the shape's own frame, like a low-poly UV sphere: `facets` cells around, half as many from
-// top to bottom. Cell centres include straight up/down and the four sides, so cylinder caps and cube
-// faces keep their exact normals. The silhouette stays smooth; only the shading is faceted.
-vec3 facetNormal(vec3 nw) {
+// The nearest shape the ray o + d t hits for t < tmax (world space, d of unit length). Each object
+// is the mesh moved to objs[i].xyz, scaled by objs[i].w and turned by yaw. The ray is moved into each
+// object's frame in turn and walks the mesh's BVH there: each inner node holds its two children's
+// boxes (4 texels); leaf children are tested at once, inner ones visited nearer first. One loop walks
+// every object, so the compiled shader holds one copy of the walk per call, not one per object.
+// Returns kind 0 and t = tmax if no shape is hit. anyHit: return at the first hit found (shadow rays).
+// proxy: walk the mesh's simplified copy and count only its front faces: for rays that start outside
+// the shapes and need no fine detail (shadows, ambient occlusion, reflections). A ray starting just
+// inside that copy (its surface is not exactly the mesh's) then gets out without hitting it.
+// shade: find the normals at the hit (not for anyHit).
+Hit objectsHit(vec3 o, vec3 d, float tmax, bool anyHit, bool proxy, bool shade) {
     float c = cos(yaw), s = sin(yaw);
-    vec3 n = vec3(nw.x * c + nw.z * s, nw.y, -nw.x * s + nw.z * c);  // into the shape's frame
-    float around = 6.2831853 / facets, down = 6.2831853 / facets;    // cell sizes (half as many rows)
-    float phi = round(atan(n.z, n.x) / around) * around;
-    float th = round(acos(clamp(n.y, -1.0, 1.0)) / down) * down;
-    n = vec3(sin(th) * cos(phi), cos(th), sin(th) * sin(phi));
-    return vec3(c * n.x - s * n.z, n.y, s * n.x + c * n.z);           // back to world space
-}
-vec3 normalAt(vec3 p) {
-    if (shape == 6 && flatFaces == 1) {
-        vec3 f = meshFaceNormal(p);
-        if (f != vec3(0.0)) return f;
-    }
-    float e = normalEps;
-    vec3 k0 = vec3(1, -1, -1), k1 = vec3(-1, -1, 1), k2 = vec3(-1, 1, -1), k3 = vec3(1, 1, 1);
-    smoothMesh = true;
-    vec3 n = (k0 * objects(p + k0 * e) + k1 * objects(p + k1 * e) + k2 * objects(p + k2 * e) + k3 * objects(p + k3 * e));
-    smoothMesh = false;
-    n = normalize(n);
-    // the pyramid is already flat-faced; its slanted faces don't sit on the grid's rows
-    if (flatFaces == 1 && shape != 6 && shape != 5) n = facetNormal(n);
-    return n;
-}
-// How far rays leaving a surface start above it. Mesh shapes need more: their grid surface is only
-// accurate to about a grid cell, and rays starting below it shadow the surface itself (striped acne).
-float surfaceBias() { return max(0.01, normalEps * 4.0); }
-float softShadow(vec3 p, vec3 dir, float softk) {
-    // improved soft shadow (estimates the closest approach between samples): avoids the stepped
-    // bands the basic version leaves, which toon shading would otherwise turn into jagged edges
-    float res = 1.0, t = 0.05, ph = 1e10;
-    for (int i = 0; i < 32; i++) {
-        float h = objects(p + dir * t);
-        if (h < 0.0) return 0.0;  // started/landed inside a shape: fully shadowed (the formula below loses h's sign)
-        if (shape == 6) {
-            // Mesh shapes: the basic estimate. The improved one reads the grid's small bumps in
-            // successive distances as near misses, which striped concave parts (neck, chest).
-            res = min(res, softk * h / t);
-        } else {
-            float y = h * h / (2.0 * ph);
-            float d = sqrt(max(h * h - y * y, 0.0));
-            res = min(res, softk * d / max(t - y, 1e-4));
+    Hit h = Hit(tmax, 0, vec3(0.0, 1.0, 0.0), vec3(0.0, 1.0, 0.0));
+    vec3 ld = vec3(d.x * c + d.z * s, d.y, -d.x * s + d.z * c);  // direction in the mesh's frame
+    vec3 inv = 1.0 / mix(ld, vec3(1e-9), lessThan(abs(ld), vec3(1e-9)));  // no division by zero
+    int tri = -1;
+    vec2 uv = vec2(0.0);
+    int stack[16];  // prep_mesh.py keeps the BVH shallow enough for 16 entries
+    int sp = 0, node = -1, obj = -1;  // node -1: start the next object
+    vec3 lo = vec3(0.0);   // ray origin in the current object's frame
+    float lmax = 0.0;      // tmax there (scale 1 / objs[obj].w)
+    while (true) {
+        if (node < 0) {  // this object is done (or none started yet): on to the next
+            if (obj >= 0) h.t = lmax * objs[obj].w;
+            if (++obj >= NOBJ) break;
+            vec3 v = (o - objs[obj].xyz) / objs[obj].w;
+            lo = vec3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
+            lmax = h.t / objs[obj].w;
+            node = proxy ? proxyRoot : 0;
         }
-        ph = h;
-        t += clamp(h, 0.02, 0.5);
-        if (res < 0.001 || t > 20.0) break;
+        vec4 l0 = texel(meshNodes, 4 * node), l1 = texel(meshNodes, 4 * node + 1);
+        vec4 r0 = texel(meshNodes, 4 * node + 2), r1 = texel(meshNodes, 4 * node + 3);
+        float tl = boxEntry(lo, inv, l0.xyz, l1.xyz, lmax), tr = boxEntry(lo, inv, r0.xyz, r1.xyz, lmax);
+        if (tl < 1e29 && l1.w > 0.0) {  // leaf
+            if (leafHit(lo, ld, int(l0.w), int(l1.w), proxy, lmax, tri, uv)) {
+                h.kind = 1;
+                if (anyHit) break;
+            }
+            tl = 1e30;
+        }
+        if (tr < 1e29 && r1.w > 0.0) {
+            if (leafHit(lo, ld, int(r0.w), int(r1.w), proxy, lmax, tri, uv)) {
+                h.kind = 1;
+                if (anyHit) break;
+            }
+            tr = 1e30;
+        }
+        if (tl < 1e29 || tr < 1e29) {
+            bool leftFirst = tl <= tr;
+            if (max(tl, tr) < 1e29) stack[sp++] = int(leftFirst ? r0.w : l0.w);
+            node = int(leftFirst ? l0.w : r0.w);
+        } else {
+            node = sp > 0 ? stack[--sp] : -1;
+        }
     }
-    return clamp(res, 0.0, 1.0);
+    if (anyHit || !shade || tri < 0) {
+        if (h.kind == 1) h.t = lmax * objs[min(obj, NOBJ - 1)].w;
+        return h;
+    }
+    vec3 ng = normalize(cross(texel(meshTris, 3 * tri + 1).xyz, texel(meshTris, 3 * tri + 2).xyz));
+    vec3 n = ng;
+    if (flatFaces == 0)
+        n = normalize(texel(meshNormals, 3 * tri).xyz * (1.0 - uv.x - uv.y)
+                      + texel(meshNormals, 3 * tri + 1).xyz * uv.x + texel(meshNormals, 3 * tri + 2).xyz * uv.y);
+    h.n = vec3(c * n.x - s * n.z, n.y, s * n.x + c * n.z);  // back to world space
+    h.ng = vec3(c * ng.x - s * ng.z, ng.y, s * ng.x + c * ng.z);
+    return h;
 }
-float calcAO(vec3 p, vec3 n) {
-    if (aoStrength <= 0.0) return 1.0;
-    float occ = 0.0, w = 1.0;
-    for (int i = 0; i < 5; i++) {
-        float h = 0.03 + 0.17 * float(i);  // probe 0.03 .. 0.71 along the normal
-        // clamp: a probe inside a shape or under the ground counts as fully blocked, not as a huge
-        // negative distance (that is what turned the undersides of shapes black)
-        occ += (h - clamp(sceneAll(p + n * h), 0.0, h)) * w;
-        w *= 0.7;
+// Distance along the ray to the ground plane (y = 0), or 1e9 if it misses it or the ground is off.
+float groundHit(vec3 o, vec3 d) { return groundOn == 1 && d.y < -1e-4 ? -o.y / d.y : 1e9; }
+// The first surface along the ray: a shape, the ground or, kind 0, the sky. proxy: see objectsHit.
+Hit traceScene(vec3 o, vec3 d, bool proxy) {
+    float tg = groundHit(o, d);
+    Hit h = objectsHit(o, d, tg, false, proxy, true);
+    if (h.kind == 0 && tg < 1e8) h.kind = 2;  // t = tg, normal straight up
+    return h;
+}
+
+// Every ray one surface point needs for its direct light, traced in a single loop: the compiler
+// copies the whole BVH walk into each place that traces, so one loop for all of them keeps the shader
+// small and its registers free. In order:
+//   ambient occlusion: `rays` short rays over the hemisphere around n (cosine-weighted); a surface
+//     within AO_RADIUS darkens the point, nearer ones more. ao = the resulting factor.
+//   each light's soft shadow: `rays` shadow rays spread over a cone of radius 1 / softness radians
+//     around the light (a light that size gives this penumbra). sh = share of each light that arrives.
+//   each light's subsurface thickness: how far a ray toward the light travels inside the shape before
+//     it gets out, at most 2. Only where light shines through from behind (n.l < 0.1).
+// Ray patterns are spirals turned by `jitter`. Lights facing away get no shadow rays: past the
+// diffuse wrap and the subsurface blend nothing uses them.
+const float AO_RADIUS = 0.7;
+void surfaceRays(vec3 pos, vec3 n, bool obj, bool shadows, int rays, out float ao, out vec4 sh, out vec4 thick) {
+    ivec4 shadowN = ivec4(0), thickN = ivec4(0);
+    for (int i = 0; i < 4; i++) {
+        if (dot(lcol[i], lcol[i]) <= 0.0) continue;
+        float ndl = dot(n, ldir[i]);
+        if (shadows && ndl > -max(wrapv, 0.1) && lopt[i].x > 0.0) shadowN[i] = 1.0 / lopt[i].x < 0.01 ? 1 : rays;
+#if SSS
+        if (obj && sssv > 0.0 && ndl < 0.1) thickN[i] = 1;
+#endif
     }
-    return pow(clamp(1.0 - 0.9 * occ, 0.0, 1.0), aoStrength);
+    int aoN = aoStrength > 0.0 ? rays : 0;
+    ivec4 perLight = shadowN + thickN;
+    int total = aoN + perLight.x + perLight.y + perLight.z + perLight.w;
+    vec3 start = pos + n * SURFACE_BIAS;
+    float occ = 0.0;
+    vec4 lit = vec4(0.0);
+    thick = vec4(2.0);
+    for (int j = 0; j < total; j++) {
+        int k = j, li = 0, count = aoN;
+        vec3 o = start, d, t1, t2, axis = n;
+        float tmax = 1e9, spread = 1.0;
+        bool shadow = false;
+        if (k >= aoN) {  // which light, and which of its rays
+            k -= aoN;
+            while (k >= perLight[li]) k -= perLight[li++];
+            axis = ldir[li];
+            shadow = k < shadowN[li];
+            count = shadowN[li];
+            spread = 1.0 / lopt[li].x;
+        }
+        if (j >= aoN && !shadow) {  // thickness: from just inside, straight toward the light
+            o = pos - n * 0.005;
+            d = axis;
+            tmax = 2.0;
+        } else {
+            basis(axis, t1, t2);
+            float a = jitter + 2.39996 * float(k), r = count > 1 ? sqrt((float(k) + 0.5) / float(count)) : 0.0;
+            if (shadow) {
+                // Lift the shadow ray off the surface more at grazing angles: near the terminator the
+                // smooth normal says lit where the mesh's own neighbouring faces block the light, which
+                // draws the faces as jagged dark steps. Convex shapes cannot shadow themselves there
+                // anyway. The ground can't shadow itself.
+                if (obj) o += n * (0.1 * (1.0 - clamp(abs(dot(n, axis)), 0.0, 1.0)));
+                d = normalize(axis + (t1 * cos(a) + t2 * sin(a)) * r * spread);
+            } else {
+                d = (t1 * cos(a) + t2 * sin(a)) * r + n * sqrt(1.0 - r * r);
+                tmax = min(groundHit(o, d), AO_RADIUS);  // the ground occludes too
+            }
+        }
+        Hit h = objectsHit(o, d, tmax, shadow, j < aoN || shadow, false);
+        if (j < aoN) occ += 1.0 - h.t / AO_RADIUS;
+        else if (shadow) lit[li] += h.kind == 0 ? 1.0 : 0.0;
+        else thick[li] = h.t;
+    }
+    ao = aoN > 0 ? pow(clamp(1.0 - occ / float(aoN), 0.0, 1.0), aoStrength) : 1.0;
+    sh = mix(vec4(1.0), lit / vec4(max(shadowN, 1)), greaterThan(shadowN, ivec4(0)));
 }
 float diffuse(float ndl) { return clamp((ndl + wrapv) / (1.0 + wrapv), 0.0, 1.0); }
 
@@ -204,34 +274,13 @@ vec3 skyWithSun(vec3 d) {  // the background: also the sun disc
     return skyGlow(d) + sunc * (dot(d, L) > 0.9996 ? 3.0 : 0.0);
 }
 
-// March a ray through the scene. kind: 0 = sky, 1 = object, 2 = ground. Returns the hit distance.
-float traceScene(vec3 o, vec3 d, out int kind) {
-    float tg = d.y < -1e-4 ? -o.y / d.y : 1e9;
-    float t = 0.0, tmax = min(tg, 40.0);
-    kind = 0;
-    for (int i = 0; i < 90; i++) {
-        float dist = objects(o + d * t);
-        if (dist < 0.0015 * max(t, 1.0)) { kind = 1; return t; }
-        t += dist;
-        if (t > tmax) break;
-    }
-    if (tg < 1e8) { kind = 2; return tg; }
-    return 0.0;
-}
-// From a point inside a shape, march to where the ray leaves it, at most tmax. Returns the distance.
-float traceInside(vec3 o, vec3 d, float tmax) {
-    float t = 0.0;
-    for (int i = 0; i < 64; i++) {
-        float h = -objects(o + d * t);  // distance to the surface from inside
-        if (h < 0.001 || t > tmax) break;
-        t += max(h, 0.002);
-    }
-    return min(t, tmax);
-}
 
-float cel(float x, float edge) { return smoothstep(edge - 0.02, edge + 0.02, x); }
 const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
 const float PI = 3.14159265;
+float cel(float x, float edge, float w) { return smoothstep(edge - w, edge + w, x); }
+float pow5(float x) { float x2 = x * x; return x2 * x2 * x; }
+float f0Of(float n) { float r = (n - 1.0) / (n + 1.0); return r * r; }  // reflectance at normal incidence
+float schlick1(float f0, float c) { return f0 + (1.0 - f0) * pow5(1.0 - clamp(c, 0.0, 1.0)); }
 
 // ---- materials
 // GGX (Trowbridge-Reitz) microfacet specular with Smith height-correlated visibility, times n.l. The
@@ -243,59 +292,131 @@ float ggx(float ndl, float ndv, float ndh, float rgh) {
     float V = 0.5 / (ndl * sqrt(ndv * ndv * (1.0 - a2) + a2) + ndv * sqrt(ndl * ndl * (1.0 - a2) + a2) + 1e-5);
     return PI * D * V * ndl;
 }
-vec3 schlick(vec3 f0, float c) { return f0 + (1.0 - f0) * pow(1.0 - clamp(c, 0.0, 1.0), 5.0); }
-float glassF0() { float r = (ior - 1.0) / (ior + 1.0); return r * r; }
-// Reflectance at normal incidence. Shapes: a dielectric from the Specular slider (50% -> 4%, as in
-// Disney's model) that Reflectivity pushes toward a mirror; metals reflect in their own colour; glass
-// by its IOR. Ground: its reflectivity.
-vec3 baseF0(vec3 alb, bool obj) {
-    if (!obj) return vec3(groundReflect);
-    vec3 f0 = mix(mix(vec3(0.08 * specv), vec3(1.0), reflectv), alb, metal);
-    return mix(f0, vec3(glassF0()), glass);
+// Dielectric reflectance of the base layer (no tint): the IOR's Fresnel, scaled at normal incidence
+// by the IOR level (0.5 = as is, 1 = twice, 0 = none at any angle).
+float dielectricFresnel(float c) {
+    float level = 2.0 * specv;
+    return schlick1(min(f0Of(ior) * level, 1.0), c) * min(level, 1.0);
 }
-// Share of the environment a surface reflects toward the viewer, per colour channel: Fresnel rising
-// toward the silhouette (`edge` scales that rise; roughness damps it: rough surfaces have no bright
-// mirror edge) times microfacet masking (Schlick-GGX, k = roughness / 2), which keeps a rough
+// Specular reflectance of the shapes' base layer toward a direction at cosine c to the normal
+// (or the half vector): a tinted dielectric mixed with a metal, which reflects in the base colour
+// with edges toward the specular tint. A thin film on top makes it iridescent: the light reflected
+// at the film's top and bottom faces interferes (Airy summation), per colour channel at 650, 532
+// and 450 nm.
+vec3 baseFresnel(float c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 metalF = albedoObj + (specTint - albedoObj) * pow5(1.0 - c);
+#if FILM
+    if (filmNm > 0.0) {
+        float ct = sqrt(max(1.0 - (1.0 - c * c) / (filmIor * filmIor), 0.0));  // cosine inside the film
+        // amplitude reflection coefficients, signed by the phase flip at a denser medium (metals flip)
+        float r12 = sign(1.0 - filmIor) * sqrt(schlick1(f0Of(filmIor), c));
+        float r = (ior - filmIor) / (ior + filmIor);
+        vec3 metalIn = albedoObj + (specTint - albedoObj) * pow5(1.0 - ct);
+        vec3 r23 = mix(vec3(sign(filmIor - ior) * sqrt(schlick1(r * r, ct))), -sqrt(metalIn), metal);
+        vec3 x = 2.0 * r12 * r23 * cos(4.0 * PI * filmIor * filmNm * ct / vec3(650.0, 532.0, 450.0));
+        vec3 R = (r12 * r12 + r23 * r23 + x) / (1.0 + r12 * r12 * r23 * r23 + x);
+        return clamp(R, 0.0, 1.0) * mix(specTint * min(2.0 * specv, 1.0), vec3(1.0), metal);
+    }
+#endif
+    return mix(specTint * dielectricFresnel(c), metalF, metal);
+}
+// The ground: a plain dielectric of reflectance groundReflect whose edge brightening scales with it.
+vec3 surfaceFresnel(float c, bool obj) {
+    return obj ? baseFresnel(c) : vec3(groundReflect * (1.0 + (1.0 - groundReflect) * pow5(1.0 - clamp(c, 0.0, 1.0))));
+}
+// Share of the environment a layer reflects toward the viewer: Fresnel (f0 at normal incidence, fv
+// at the view angle), its rise toward the silhouette damped by roughness (rough surfaces have no
+// bright mirror edge), times microfacet masking (Schlick-GGX, k = roughness / 2), which keeps a rough
 // silhouette from turning into a thin mirror ring of compressed horizon/fog.
-vec3 envReflectance(vec3 f0, float ndv, float rgh, float edge) {
-    float fr = pow(1.0 - ndv, 5.0) * (1.0 - rgh) * (1.0 - rgh) * edge;
+vec3 envShare(vec3 f0, vec3 fv, float ndv, float rgh) {
     float k = rgh * 0.5;
-    return clamp((f0 + (1.0 - f0) * fr) * (ndv / (ndv * (1.0 - k) + k)), 0.0, 1.0);
+    return clamp(mix(f0, fv, (1.0 - rgh) * (1.0 - rgh)) * (ndv / (ndv * (1.0 - k) + k)), 0.0, 1.0);
 }
 // Light coloured by passing `dist` through glass: the shape colour is what is left after crossing
-// the shape's full height (2 units) at Glass Density 1.
+// the shape's full height (2 units) at density 1.
 vec3 glassTint(float dist) { return pow(max(albedoObj, vec3(1e-3)), vec3(glassDensity * dist * 0.5)); }
+// What a thin-walled shape lets through, both walls together.
+vec3 thinTint() { return pow(max(albedoObj, vec3(1e-3)), vec3(glassDensity)); }
 // Subsurface scattering: mean free path per colour channel. Light travels further inside in the
 // channels the shape colour is strong in (red in skin, green in jade).
 vec3 sssMfp(vec3 alb) { return max(sssRadius * (0.2 + alb), vec3(1e-4)); }
+// What a shape lets through to its shadow (straight through the middle, both surfaces): light passing
+// its transparent share (alpha) and its transmission.
+vec3 shadowThrough() {
+    float t = 1.0 - dielectricFresnel(1.0);
+    vec3 trans = glass * (1.0 - metal) * (thinWall == 1 ? thinTint() : glassTint(2.0)) * t * t;
+    return vec3(1.0 - alphav) + alphav * trans;
+}
+// Oren-Nayar rough diffuse (Fujii's improved form, scaled to this renderer's convention): a factor on
+// the Lambert light. Rough surfaces look flatter: brighter toward the light's side, darker facing it.
+float orenNayar(vec3 l, vec3 v, float ndl, float ndv) {
+    float s = dot(l, v) - ndl * ndv;
+    float t = s > 0.0 ? max(max(ndl, ndv), 1e-4) : 1.0;
+    return max((1.0 + diffRough * s / t) / (1.0 + 0.2878 * diffRough), 0.0);
+}
+#if SHEEN
+// Sheen: the Charlie microfiber distribution with Neubelt's visibility, times n.l (and PI, as ggx).
+float sheenLobe(float ndl, float ndv, float ndh) {
+    float inv = 1.0 / max(sheenRough * sheenRough, 1e-3);
+    float D = (2.0 + inv) * pow(max(1.0 - ndh * ndh, 0.0), inv * 0.5) / (2.0 * PI);
+    return PI * D * ndl / (4.0 * (ndl + ndv - ndl * ndv) + 1e-4);
+}
+// Share of light from all around that the sheen reflects (a fit of the lobe's directional albedo).
+float sheenAlbedo(float ndv) {
+    float r = max(sheenRough, 0.1);
+    return min(0.38 / r * pow(1.0 - ndv, 1.6 + 0.2 / (r * r)) + 0.16 * r * r, 1.0);
+}
+#endif
+#if COAT
+// Share of light under the coat that comes back out through it: tinted, minus what the coat reflects.
+vec3 coatThrough(float ndv) {
+    return mix(vec3(1.0), coatTint, coatv) * (1.0 - coatv * schlick1(f0Of(coatIor), ndv));
+}
+#endif
+#if TOON
+// The lights' direct light split into toonBands flat tones: band edges at toonPos * k / N of full
+// light, softened by toonSoft; tones evenly spaced from toonShadow (the deepest) to fully lit. Lit
+// parts keep the colour of the lights that reach them.
+vec3 toonDirect(vec3 direct) {
+    float full = max(dot(lightFull, LUMA), 1e-5);
+    float r = dot(direct, LUMA) / full;  // 1 = lit by every light
+    float nb = float(toonBands), w = 0.02 + toonSoft * 0.5 / nb;
+    float tone = 0.0;
+    for (int k = 1; k < toonBands; k++) tone += cel(r, toonPos * float(k) / nb, w) / (nb - 1.0);
+    vec3 hue = mix(lightFull, direct / max(r, 1e-4), clamp(r * 4.0, 0.0, 1.0));
+    return hue * mix(toonShadow, vec3(1.0), tone);
+}
+#endif
 
-// What a glass shape lets through to its shadow (straight through the middle, both surfaces).
-vec3 glassShadow() { float t = 1.0 - glassF0(); return glass * glassTint(2.0) * t * t; }
-
-// Direct light from the four lights plus sky/ground ambient (no reflections). Returns the diffuse
-// part; `extra` gets what sits on top of reflections: GGX specular, rim and emission.
-// Toon shading quantises the *total* diffuse light into toonBands tones (keeping its hue), so there
-// is one consistent set of cel edges instead of a separate edge per lighting term.
-vec3 lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, bool shadows, out vec3 extra) {
-    vec3 start = pos + n * surfaceBias();
-    float ao = calcAO(pos, n);
+// Direct light from the four lights plus sky/ground ambient (no reflections), in three layers:
+// diffuse = the diffuse light (beneath the reflections); extra = what sits on top of the base
+// reflections but under the coat: specular, sheen, rim and emission; coat = the coat's highlights.
+// rays: per soft shadow and for the ambient occlusion.
+struct Lit { vec3 diffuse, extra, coat; };
+Lit lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, bool shadows, int rays) {
+    float ao;
+    vec4 shadow, thick;
+    surfaceRays(pos, n, obj, shadows, rays, ao, shadow, thick);
     float ndv = clamp(dot(n, v), 1e-4, 1.0);
-    float shin = max(2.0 / (max(rough, 0.05) * max(rough, 0.05)) - 2.0, 2.0);  // toon highlight size
-    vec3 f0 = baseF0(alb, obj);
-    vec3 through = glassShadow();
-    vec3 light = vec3(0.0);  // light arriving at the surface (multiplied by albedo at the end)
-    extra = obj ? alb * emitv : vec3(0.0);
+    vec3 through = shadowThrough();
+    vec3 direct = vec3(0.0);  // the lights' diffuse light (toon shading bands this)
+    Lit o = Lit(vec3(0.0), obj ? emitCol : vec3(0.0), vec3(0.0));
+#if SSS
+    float sss = obj ? sssv : 0.0;
+#else
+    float sss = 0.0;
+#endif
+    // toon highlight: size as a Phong exponent, edge width from its hardness
+    float shin = max(2.0 / (toonSpecSize * toonSpecSize) - 2.0, 2.0), hw = mix(0.5, 0.02, toonSpecHard);
     for (int i = 0; i < 4; i++) {
         if (dot(lcol[i], lcol[i]) <= 0.0) continue;
         vec3 Ld = ldir[i];
-        float ndl = dot(n, Ld);
-        // Lift the shadow ray off the surface more at grazing angles: near the terminator a ray towards
-        // the light skims the shape's own surface and returns a noisy value. Convex shapes cannot
-        // shadow themselves there anyway.
-        vec3 sstart = obj ? start + n * (0.1 * (1.0 - clamp(abs(ndl), 0.0, 1.0))) : start;  // ground can't self-shadow
-        float sh = (shadows && lopt[i].x > 0.0) ? softShadow(sstart, Ld, lopt[i].x) : 1.0;
-        float sss = obj ? sssv : 0.0;
-        light += lcol[i] * diffuse(ndl) * (sh + (1.0 - sh) * through) * (1.0 - sss);  // glass: tinted shadows
+        float ndl = dot(n, Ld), nl = clamp(ndl, 0.0, 1.0);
+        float sh = shadow[i];
+        float on = obj && diffRough > 0.0 ? orenNayar(Ld, v, ndl, ndv) : 1.0;
+        direct += lcol[i] * diffuse(ndl) * on * (sh + (1.0 - sh) * through) * (1.0 - sss);  // tinted shadows
+#if SSS
         if (sss > 0.0) {
             // Subsurface scattering, approximated for real-time (GI does the true random walk): light
             // spreads past the terminator, further in the channels that scatter further, and shines
@@ -304,40 +425,45 @@ vec3 lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, bool shadows, ou
             vec3 mfp = sssMfp(alb);
             vec3 w = clamp(mfp * 4.0, 0.0, 1.0);
             vec3 wrapped = clamp((ndl + w) / (1.0 + w), 0.0, 1.0);
-            light += lcol[i] * sss * wrapped * mix(1.0, sh, smoothstep(-0.1, 0.1, ndl));
+            direct += lcol[i] * sss * wrapped * mix(1.0, sh, smoothstep(-0.1, 0.1, ndl));
             float back = clamp(0.1 - ndl, 0.0, 1.0);
-            if (back > 0.0) {
-                float thick = traceInside(pos - n * 0.005, Ld, 2.0);
-                light += lcol[i] * sss * back * exp(-thick / mfp);
-            }
+            if (back > 0.0) direct += lcol[i] * sss * back * exp(-thick[i] / mfp);
         }
+#endif
         if (obj) {
-            float rim = pow(1.0 - ndv, 2.5) * clamp(ndl, 0.0, 1.0);
-            rim = mix(rim, cel(rim, 0.25) * 0.6, toon);
-            extra += (alb * 0.5 + 0.5) * lcol[i] * lopt[i].z * rim * ao;
+            float rim = pow(1.0 - ndv, 2.5) * nl;
+            rim = mix(rim, cel(rim, pow(1.0 - toonRim, 2.5), hw) * 0.6, toon);
+            o.extra += (alb * 0.5 + 0.5) * lcol[i] * lopt[i].z * rim * ao;
             vec3 h = normalize(Ld + v);
-            float ndh = clamp(dot(n, h), 0.0, 1.0);
-            vec3 sp = schlick(f0, dot(v, h)) * ggx(clamp(ndl, 0.0, 1.0), ndv, ndh, rough) * sh;
+            float ndh = clamp(dot(n, h), 0.0, 1.0), vdh = dot(v, h);
+            vec3 sp = baseFresnel(vdh) * ggx(nl, ndv, ndh, rough) * sh;
+#if TOON
             float lobe = pow(ndh, shin) * (ndl > 0.0 ? 1.0 : 0.0);
-            sp = mix(sp, vec3(cel(lobe * cel(sh, 0.5), 0.5) * 1.4 * specv), toon);
-            extra += lcol[i] * sp * lopt[i].y;
+            vec3 toonSpec = mix(specTint * 1.26 * specv, alb, metal);
+            sp = mix(sp, toonSpec * cel(lobe * cel(sh, 0.5, 0.02), 0.5, hw), toon);
+#endif
+            o.extra += lcol[i] * sp * lopt[i].y;
+#if SHEEN
+            o.extra += lcol[i] * sheenTint * (sheenv * sheenLobe(nl, ndv, ndh) * sh);
+#endif
+#if COAT
+            o.coat += lcol[i] * (coatv * schlick1(f0Of(coatIor), vdh) * ggx(nl, ndv, ndh, coatRough) * sh * lopt[i].y);
+#endif
         }
     }
+#if TOON
+    direct = mix(direct, toonDirect(direct), toon);
+#endif
+    // ambient: sky from above, light bounced off the ground from below (no ground: sky all round)
     vec3 bounce = gnd * (groundLight + skyFill(vec3(0.0, 1.0, 0.0)) * 0.5);
-    vec3 hemi = bounce + (skyFill(n) - bounce) * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    light += hemi * ambient * ao;
-    if (toon > 0.0) {
-        // Split the light into toonBands tones: band edges at 0.7*k/N of full light, tones evenly spaced
-        // from 0.25 (deepest shadow) to 1.0 (fully lit). Two bands = a single lit/shadow edge.
-        float l = max(dot(light, LUMA), 1e-5);
-        float r = l / lightRef;                       // 1 = fully lit by every light
-        float nb = float(toonBands);
-        float tone = 0.25;
-        for (int k = 1; k < toonBands; k++)
-            tone += cel(r, 0.7 * float(k) / nb) * (0.75 / (nb - 1.0));
-        light = mix(light, light * (tone * lightRef / l), toon);
-    }
-    return alb * light * (obj ? 1.0 - metal : 1.0);  // metals have no diffuse light
+    vec3 hemi = groundOn == 1 ? bounce + (skyFill(n) - bounce) * clamp(n.y * 0.5 + 0.5, 0.0, 1.0) : skyFill(n);
+    vec3 amb = hemi * ambient * ao;
+#if SHEEN
+    if (obj) o.extra += sheenTint * sheenv * sheenAlbedo(ndv) * amb;
+#endif
+    // metals and transmission have no diffuse light
+    o.diffuse = alb * (direct + amb) * (obj ? (1.0 - metal) * (1.0 - glass) : 1.0);
+    return o;
 }
 
 // Horizon haze on the ground plus depth fog that starts just behind the main subject.
@@ -346,108 +472,166 @@ float fogFade(float t, bool obj) {
     return max(fade, 1.0 - exp(-max(t - fogStart, 0.0) * fog * 0.3));
 }
 
-vec3 surfaceAt(vec3 pos, int kind, out vec3 n, out vec3 alb) {
-    n = vec3(0, 1, 0);
-    alb = gnd;
-    if (kind == 1) {
-        pos.y = max(pos.y, 0.0);
-        n = normalAt(pos);
-        // The march stops up to ~0.01 outside the surface, by an amount that changes in bands with
-        // distance. Step onto the surface, so offsets into the shape (subsurface, glass) start inside.
-        pos -= n * objects(pos);
-        alb = albedoObj;
-    }
-    return pos;
+// Glossy reflection rays: one for mirrors, else a spiral over a cone around the mirror direction
+// that widens with roughness (toon: always one, crisp, no grain at band edges).
+int glossyCount(float rgh) { return rgh * rgh * (1.0 - toon) < 0.0064 ? 1 : (aaGrid > 1 ? 4 : 8); }
+vec3 glossyRay(vec3 r, vec3 n, float rgh, int k, int count) {
+    vec3 t1, t2;
+    basis(r, t1, t2);
+    float a = jitter + 2.39996 * float(k), rad = count > 1 ? sqrt((float(k) + 0.5) / float(count)) : 0.0;
+    vec3 rd = normalize(r + (t1 * cos(a) + t2 * sin(a)) * rad * rgh * rgh * (1.0 - toon));
+    return dot(rd, n) < 0.0 ? r : rd;  // keep rays above the surface
 }
 
-// A surface seen in a reflection or through glass: direct light plus a sky reflection, without
-// tracing further (GLSL has no recursion). Glass shows the sky behind it.
-vec3 shadeSecondary(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj) {
-    vec3 extra;
-    vec3 base = lightSurface(pos, n, v, alb, obj, !obj, extra);
-    if (obj) base = mix(base, skyAt(-v) * glassTint(2.0), glass);
+// Each layer's share of what the camera sees at a surface (normal n, view direction v), in the
+// order they stack: alpha, the coat (coat = its reflections' share; under = what it lets through),
+// the base layer's reflections (refl, beneath the coat), its diffuse light and transmission.
+struct Layers { vec3 under, refl; float coat; };
+Layers layers(vec3 n, vec3 v, bool obj, bool traceBase) {
     float ndv = clamp(dot(n, v), 1e-4, 1.0);
-    vec3 refl = envReflectance(baseF0(alb, obj), ndv, obj ? rough : groundRough, obj ? 1.0 : groundReflect);
-    return mix(base, skyGlow(reflect(-v, n)), refl) + extra;
-}
-
-// What a reflection ray sees: the sky or the lit shapes/ground.
-vec3 reflectionSample(vec3 o, vec3 rd, float tCam) {
-    int rk;
-    float rt = traceScene(o, rd, rk);
-    if (rk == 0) return skyGlow(rd);
-    vec3 rn, ralb;
-    vec3 rpos = surfaceAt(o + rd * rt, rk, rn, ralb);
-    return mix(shadeSecondary(rpos, rn, -rd, ralb, rk == 1), skyHor, fogFade(tCam + rt, rk == 1));
-}
-
-// Glossy reflection of the scene at pos: several rays around the mirror direction r, spread in a
-// cone that widens with roughness, averaged.
-vec3 tracedEnv(vec3 pos, vec3 n, vec3 r, float t, vec2 frag, float rgh) {
-    vec3 t1 = normalize(cross(r, abs(r.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
-    vec3 t2 = cross(r, t1);
-    float spread = rgh * rgh * (1.0 - toon);  // toon: crisp reflections, no grain at band edges
-    int count = spread < 0.0064 ? 1 : (aaGrid > 1 ? 4 : 8);  // with AA: 4 rays x 4 samples = 16 per pixel
-    float rot = 6.2832 * fract(sin(dot(frag, vec2(12.9898, 78.233))) * 43758.5453);  // per-pixel jitter
-    vec3 env = vec3(0.0);
-    for (int k = 0; k < count; k++) {
-        float a = rot + 2.39996 * float(k), rad = count > 1 ? sqrt((float(k) + 0.5) / float(count)) : 0.0;
-        vec3 rd = normalize(r + (t1 * cos(a) + t2 * sin(a)) * rad * spread);
-        if (dot(rd, n) < 0.0) rd = r;  // keep rays above the surface
-        env += reflectionSample(pos + n * 0.02, rd, t);
+    Layers l;
+    l.refl = envShare(surfaceFresnel(1.0, obj), surfaceFresnel(ndv, obj), ndv, obj ? rough : groundRough);
+    // Untraced, a plain sky reflection gives the faint Fresnel sheen every dielectric has (none in
+    // toon shading).
+    if (!traceBase) l.refl *= 1.0 - toon;
+    float a = obj ? alphav : 1.0;
+    l.under = vec3(a);
+    l.coat = 0.0;
+#if COAT
+    if (obj) {
+        float f0 = f0Of(coatIor);
+        l.under *= coatThrough(ndv);
+        l.coat = a * coatv * envShare(vec3(f0), vec3(schlick1(f0, ndv)), ndv, coatRough).x;
     }
-    env /= float(count);
-    // toon: posterise the reflection's brightness into 4 bands, measured perceptually and keeping
-    // its hue, using each band's midpoint so dark scenes never collapse to black
-    float lum = max(dot(env, LUMA), 1e-5);
-    float band = (floor(pow(lum, 1.0 / 2.2) * 4.0) + 0.5) / 4.0;
-    return mix(env, env * (pow(band, 2.2) / lum), toon);
-}
-
-// What is seen through glass at pos (outward normal n, view ray d): refract in, bounce off the inside
-// while the angle is too shallow to get out (total internal reflection), refract out.
-vec3 refractedColor(vec3 pos, vec3 n, vec3 d, float tCam) {
-    vec3 rd = refract(d, n, 1.0 / ior);
-    vec3 p = pos - n * 0.005;
-    vec3 tint = vec3(1.0);
-    for (int k = 0; k < 4; k++) {
-        float s = traceInside(p, rd, 1e3);
-        p += rd * s;
-        tint *= glassTint(s);
-        vec3 nOut = normalAt(p);
-        vec3 outD = refract(rd, -nOut, ior);
-        if (dot(outD, outD) > 0.0) return tint * reflectionSample(p + nOut * 0.01, outD, tCam);
-        rd = reflect(rd, -nOut);
-        p -= nOut * 0.005;
-    }
-    return tint * reflectionSample(p, rd, tCam);  // still inside after 4 bounces: leave as is
+#endif
+    return l;
 }
 
 // One camera sample -> display-referred colour (after exposure and tone mapping, before sRGB).
+// Shades the surface the camera ray hits and then, in the TRACED variant, the surfaces its secondary
+// rays hit: the reflections of the base layer and of the coat, what shows through transmission
+// (refracted, or straight through a thin wall) and through the transparent share (straight through),
+// each weighted by its share of the pixel (see layers). Every surface is traced and lit in the same
+// loop: the compiler copies the whole BVH walk and lighting into every place that calls them, so one
+// call of each keeps the shader small and its registers free. GLSL has no recursion: the surfaces
+// that secondary rays hit show the sky in their own reflections and transmission.
 vec3 shadePixel(vec2 frag) {
     vec2 uv = frag / res * 2.0 - 1.0;
     vec3 d = normalize(camFwd + camRight * (uv.x * res.x / res.y * tanHalf) + camUp * (uv.y * tanHalf));
-    int kind;
-    float t = traceScene(camPos, d, kind);
-    if (flatView > 0.5) return kind == 1 ? albedoObj : kind == 2 ? gnd : skyAt(d);
-
-    vec3 col = skyWithSun(d);
-    if (kind > 0) {
-        vec3 n, alb, extra;
-        vec3 pos = surfaceAt(camPos + d * t, kind, n, alb);
-        bool obj = kind == 1;
-        vec3 base = lightSurface(pos, n, -d, alb, obj, true, extra);
-        if (obj && glass > 0.0) base = mix(base, refractedColor(pos, n, d, t), glass);
-        float ndv = clamp(dot(n, -d), 1e-4, 1.0);
-        float rgh = obj ? rough : groundRough;
-        vec3 refl = envReflectance(baseF0(alb, obj), ndv, rgh, obj ? 1.0 : groundReflect);
-        // Trace reflections when the material asks for them; otherwise a plain sky reflection gives the
-        // faint Fresnel sheen every dielectric has (none in toon shading).
-        bool traced = obj ? (reflectv > 0.0 || metal > 0.0 || glass > 0.0) : groundReflect > 0.0;
-        vec3 r = reflect(d, n);
-        vec3 env = traced ? tracedEnv(pos, n, r, t, frag, rgh) : skyGlow(r);
-        if (!traced) refl *= 1.0 - toon;
-        col = mix(mix(base, env, refl) + extra, skyHor, fogFade(t, obj));
+    jitter = 6.2832 * fract(sin(dot(frag, vec2(12.9898, 78.233))) * 43758.5453);
+    vec3 col = vec3(0.0);
+    // the camera ray's surface, kept for its secondary rays
+    vec3 pos0 = camPos, n0 = vec3(0.0, 1.0, 0.0);
+    float t0 = 0.0, keep = 1.0;  // keep: what depth fog leaves of the secondary rays' light
+    bool obj0 = false, traceBase = false;
+    int nBase = 0, nCoat = 0, nTrans = 0, rays = 0;
+    for (int j = -1; j < rays; j++) {  // j = -1: the camera ray
+        vec3 o = camPos, rd = d, w = vec3(1.0), tint = vec3(1.0);
+        int walk = 0;  // 0 = outside, 1 = inside, bending at the surface, 2 = inside, going straight
+        bool reflection = false;
+#if TRACED
+        if (j >= 0) {
+            Layers l = layers(n0, -d, obj0, traceBase);
+            vec3 r = reflect(d, n0);
+            o = pos0 + n0 * 0.02;
+            reflection = j < nBase + nCoat;
+            if (j < nBase) {
+                rd = glossyRay(r, n0, obj0 ? rough : groundRough, j, nBase);
+                w = l.under * l.refl / float(nBase);
+            } else if (reflection) {
+                rd = glossyRay(r, n0, coatRough, j - nBase, nCoat);
+                w = vec3(l.coat / float(nCoat));
+            } else {
+                o = pos0 - n0 * 0.005;
+                walk = 2;
+                w = vec3(1.0 - alphav);
+                if (j < nBase + nCoat + nTrans) {
+                    w = l.under * (1.0 - l.refl) * glass * (1.0 - metal);
+                    if (thinWall == 1) tint = thinTint();
+                    else {
+                        rd = refract(d, n0, 1.0 / ior);
+                        walk = 1;
+                    }
+                }
+            }
+            w *= keep;
+        }
+#endif
+        float tt = t0;
+        Hit h;
+        for (int k = 0; k < 5; k++) {
+            h = traceScene(o, rd, j >= 0 && walk == 0);  // secondary rays outside: the simplified copy is enough
+            if (walk == 0 || h.kind != 1 || k == 4) break;
+            // inside the shape, at its far side: out, or (glass, too shallow to get out) reflect inside
+            o += rd * h.t;
+            tt += h.t;
+            vec3 outD = walk == 1 ? refract(rd, -h.n, ior) : rd;
+            if (walk == 1) tint *= glassTint(h.t);
+            if (dot(outD, outD) > 0.0) {
+                o += h.n * 0.01;
+                rd = outD;
+                walk = 0;
+            } else {
+                rd = reflect(rd, -h.n);
+                o -= h.n * 0.005;
+            }
+        }
+        if (j < 0 && flatView > 0.5) return h.kind == 1 ? albedoObj : h.kind == 2 ? gnd : skyAt(d);
+        vec3 c = j < 0 ? skyWithSun(rd) : skyGlow(rd);
+        if (h.kind > 0) {
+            bool obj = h.kind == 1;
+            vec3 pos = o + rd * h.t, n = h.n, v = -rd;
+            // with AA: 4 rays x 4 samples = 16 per pixel; secondary rays: 1, the many per pixel
+            // average their noise. Shapes seen in reflections have no shadows of their own.
+            Lit lit = lightSurface(pos, n, v, obj ? albedoObj : gnd, obj, j < 0 || !obj, j < 0 ? (aaGrid > 1 ? 4 : 8) : 1);
+#if TRACED
+            bool traced = j < 0 && (obj ? traceObj : traceGround) == 1;
+#else
+            bool traced = false;
+#endif
+            Layers l = layers(n, v, obj, traced);
+            float a = obj ? alphav : 1.0;
+            c = l.under * ((1.0 - l.refl) * lit.diffuse + lit.extra) + a * lit.coat;
+            // what isn't traced reflects / shows the sky (the camera ray's coat, transmission and
+            // transparent share are always traced)
+            vec3 sky = skyGlow(reflect(rd, n));
+            if (!traced) c += l.under * l.refl * sky;
+            if (j >= 0 && obj) {
+                vec3 behind = skyAt(rd);
+                c += l.coat * sky + (1.0 - a) * behind;
+                c += l.under * (1.0 - l.refl) * glass * (1.0 - metal) * behind * (thinWall == 1 ? thinTint() : glassTint(2.0));
+            }
+            float fade = fogFade(tt + h.t, obj);
+            c = mix(c, skyHor, fade);
+#if TRACED
+            if (j < 0) {  // the secondary rays this surface needs
+                pos0 = pos;
+                n0 = n;
+                t0 = h.t;
+                obj0 = obj;
+                traceBase = traced;
+                keep = 1.0 - fade;
+                nBase = traced ? glossyCount(obj ? rough : groundRough) : 0;
+#if COAT
+                if (obj && coatv > 0.0) nCoat = glossyCount(coatRough);
+#endif
+#if WALK
+                if (obj && glass * (1.0 - metal) > 0.0) nTrans = 1;
+                rays = nBase + nCoat + nTrans + (obj && alphav < 1.0 ? 1 : 0);
+#else
+                rays = nBase + nCoat;
+#endif
+            }
+#endif
+        }
+        if (reflection) {
+            // toon: posterise reflections' brightness into 4 bands, measured perceptually and keeping
+            // its hue, using each band's midpoint so dark scenes never collapse to black
+            float lum = max(dot(c, LUMA), 1e-5);
+            float band = (floor(pow(lum, 1.0 / 2.2) * 4.0) + 0.5) / 4.0;
+            c = mix(c, c * (pow(band, 2.2) / lum), toon);
+        }
+        col += w * tint * c;
     }
     return toDisplay(col);
 }

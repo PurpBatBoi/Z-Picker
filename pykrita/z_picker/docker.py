@@ -84,39 +84,165 @@ SLOTS = (
     ("sky_horizon", "SKY HORIZON COLOR", "HORIZON MODE"),
     ("ground", "GROUND PLANE COLOR", "GROUND MODE"),
 )
-MATERIAL = (  # (key, label, readout format)
-    ("fog", "DEPTH FOG", "pct"),
-    ("reflect", "REFLECTIVITY", "pct"),
-    ("toon", "TOON SHADING (CEL)", "pct"),
-    ("toon_bands", "TOON BANDS", "int"),
-    ("specular", "SPECULAR", "pct"),
-    ("roughness", "ROUGHNESS", "pct"),
+# Panel rows: (key, label, readout format) is a slider; ("switch", key, label) an on/off switch;
+# ("color", key, label) a colour swatch; ("tonemap",) and ("hdri",) the tone mapping and HDRI rows.
+# Sections: (name, title, rows), shown collapsible.
+# The material panel, after Blender's Principled BSDF. The base colour is the picked colour.
+MATERIAL_TOP = (
     ("metallic", "METALLIC", "pct"),
-    ("glass", "GLASS", "pct"),
-    ("ior", "GLASS IOR", "num2"),
-    ("glass_density", "GLASS COLOUR DEPTH", "num"),
-    ("ambient", "AMBIENT LIGHT", "pct"),
-    ("ao", "AMBIENT OCCLUSION", "num"),
-    ("wrap", "SOFT WRAP", "pct"),
-    ("sss", "SUBSURFACE", "pct"),
-    ("sss_radius", "SUBSURFACE RADIUS", "num2"),
-    ("emission", "EMISSION", "num"),
-    ("ground_reflect", "GROUND REFLECTIVITY", "pct"),
-    ("ground_rough", "GROUND ROUGHNESS", "pct"),
-    ("exposure", "EXPOSURE", "num"),
+    ("roughness", "ROUGHNESS", "pct"),
+    ("ior", "IOR", "num2"),
+    ("alpha", "ALPHA", "pct"),
 )
-GI_SLIDERS = (  # shown under the global illumination switch; only the path tracer uses them
-    ("gi_samples", "GI SAMPLES", "int"),
-    ("gi_bounces", "GI BOUNCES", "int"),
-    ("gi_clamp", "FIREFLY CLAMP", "num"),
-    ("gi_denoise", "DENOISE", "pct"),
-    ("dof_aperture", "DEPTH OF FIELD (GI)", "pct"),
-    ("dof_focus", "FOCUS DISTANCE (GI)", "num"),
+MATERIAL_SECTIONS = (
+    (
+        "diffuse",
+        "DIFFUSE",
+        (("diffuse_rough", "ROUGHNESS", "pct"), ("wrap", "SOFT WRAP", "pct")),
+    ),
+    (
+        "subsurface",
+        "SUBSURFACE",
+        (("sss", "WEIGHT", "pct"), ("sss_radius", "RADIUS", "num2")),
+    ),
+    (
+        "specular",
+        "SPECULAR",
+        (("specular", "IOR LEVEL", "pct"), ("color", "spec_tint", "TINT")),
+    ),
+    (
+        "transmission",
+        "TRANSMISSION",
+        (
+            ("glass", "WEIGHT", "pct"),
+            ("glass_density", "COLOUR DEPTH", "num"),
+            ("switch", "thin_wall", "THIN WALL"),
+        ),
+    ),
+    (
+        "coat",
+        "COAT",
+        (
+            ("coat", "WEIGHT", "pct"),
+            ("coat_rough", "ROUGHNESS", "pct"),
+            ("coat_ior", "IOR", "num2"),
+            ("color", "coat_tint", "TINT"),
+        ),
+    ),
+    (
+        "sheen",
+        "SHEEN",
+        (
+            ("sheen", "WEIGHT", "pct"),
+            ("sheen_rough", "ROUGHNESS", "pct"),
+            ("color", "sheen_tint", "TINT"),
+        ),
+    ),
+    (
+        "emission",
+        "EMISSION",
+        (("color", "emission_color", "COLOR"), ("emission", "STRENGTH", "num")),
+    ),
+    ("film", "THIN FILM", (("film", "THICKNESS", "nm"), ("film_ior", "IOR", "num2"))),
+    (
+        "toon",
+        "TOON SHADING",
+        (
+            ("toon", "AMOUNT", "pct"),
+            ("toon_bands", "BANDS", "int"),
+            ("toon_soft", "BAND SOFTNESS", "pct"),
+            ("toon_pos", "BAND POSITION", "num2"),
+            ("color", "toon_shadow", "SHADOW COLOR"),
+            ("toon_spec_size", "HIGHLIGHT SIZE", "pct"),
+            ("toon_spec_hard", "HIGHLIGHT HARDNESS", "pct"),
+            ("toon_rim", "RIM WIDTH", "pct"),
+        ),
+    ),
 )
-ENV_SLIDERS = (  # shown with the HDRI loader
-    ("hdri_strength", "HDRI STRENGTH", "num"),
-    ("hdri_rotation", "HDRI ROTATION", "deg"),
+# The render & world panel.
+RENDER_SECTIONS = (
+    (
+        "render",
+        "RENDER",
+        (
+            ("exposure", "EXPOSURE", "num"),
+            ("tonemap",),
+            ("switch", "aa", "ANTI-ALIASING"),
+        ),
+    ),
+    (
+        "gi",
+        "GLOBAL ILLUMINATION",
+        (
+            ("switch", "gi", "PATH TRACING"),
+            ("gi_samples", "SAMPLES", "int"),
+            ("gi_bounces", "BOUNCES", "int"),
+            ("gi_clamp", "FIREFLY CLAMP", "num"),
+            ("gi_denoise", "DENOISE", "pct"),
+            ("dof_aperture", "DEPTH OF FIELD", "pct"),
+            ("dof_focus", "FOCUS DISTANCE", "num"),
+        ),
+    ),
+    (
+        "world",
+        "WORLD",
+        (
+            ("hdri",),
+            ("hdri_strength", "HDRI STRENGTH", "num"),
+            ("hdri_rotation", "HDRI ROTATION", "deg"),
+            ("ambient", "AMBIENT LIGHT", "pct"),
+            ("ao", "AMBIENT OCCLUSION", "num"),
+            ("fog", "DEPTH FOG", "pct"),
+        ),
+    ),
+    (
+        "ground",
+        "GROUND",
+        (
+            ("switch", "ground_on", "SHOW GROUND"),
+            ("ground_reflect", "REFLECTIVITY", "pct"),
+            ("ground_rough", "ROUGHNESS", "pct"),
+        ),
+    ),
 )
+SECTIONS_OPEN = ("render",)  # sections shown expanded until the user collapses them
+TIPS = {
+    "metallic": "0 = paint, plastic, stone; 1 = metal: no diffuse light, reflects in the base colour",
+    "roughness": "Blur of reflections and size of highlights. Below 30% the shapes' reflections are\n"
+    "ray-traced (slower)",
+    "ior": "Index of refraction: how much the surface reflects head-on, and how glass bends light",
+    "alpha": "Transparency: lower lets the background show through, unbent",
+    "diffuse_rough": "Rough diffuse (Oren-Nayar): flatter, dustier shading, like clay or the moon",
+    "wrap": "Light wrapping past the shadow edge (not in Blender): softer, skin/clay feel",
+    "sss": "Share of the diffuse light that travels under the surface (skin, wax, jade)",
+    "sss_radius": "How far light travels inside before it comes out",
+    "specular": "Reflection strength: 50% = what the IOR gives, 0 = none, 100% = twice that",
+    "spec_tint": "Colour of the reflections of non-metals; edge colour of metals",
+    "glass": "Transmission: 100% = clear glass coloured by the base colour",
+    "glass_density": "How deep the base colour gets through the shape",
+    "thin_wall": "A thin shell (bubble, window): light goes through unbent",
+    "coat": "A clear glossy layer on top of everything (car paint, lacquer)",
+    "coat_tint": "Colour of the coat: tints everything beneath it",
+    "sheen": "Soft glow at grazing angles (velvet, cloth, dust)",
+    "emission_color": "Colour the shapes glow in. Default: the base colour",
+    "emission": "Glow strength. With global illumination the shapes light the scene",
+    "film": "Thin film (soap bubble, oil slick): rainbow-coloured reflections. 0 = none",
+    "film_ior": "Index of refraction of the film",
+    "toon": "Cel shading: the lights' direct light in flat bands. Ambient and bounce light stay\n"
+    "smooth. Global illumination is off while it is on",
+    "toon_bands": "Tones the direct light is split into (2 = lit / shadow)",
+    "toon_soft": "Softness of the band edges",
+    "toon_pos": "Where the band edges sit: higher = more of the shape in shadow",
+    "toon_shadow": "Colour of the deepest band, as a share of full light (darker = darker shadows)",
+    "toon_spec_size": "Size of the flat highlight",
+    "toon_spec_hard": "Edge of the highlight and rim: 100% = hard",
+    "toon_rim": "Width of the rim light band",
+    "aa": "Smooth edges by rendering 4 samples per pixel (slower)",
+    "gi": "Path-traced bounce light and colour bleeding. Refines for ~1-2 s after each change;\n"
+    "toon shading and albedo view use the fast renderer instead.",
+    "ground_on": "Show the ground. Off: the shapes float in the sky, lit by it from below too.",
+    "fog": "Depth fog behind the main shape",
+}
 TONEMAP_LABELS = {"soft": "Soft roll-off", "agx": "AgX", "aces": "ACES"}
 LIGHT_SLIDERS = (  # (field, label, readout format)
     ("power", "POWER", "num"),
@@ -140,6 +266,12 @@ QScrollBar:vertical { background:transparent; width:8px; }
 QScrollBar::handle:vertical { background:#555; border-radius:4px; min-height:20px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
 QFrame#popup QLabel#head { color:#8a8a8a; font-size:10px; letter-spacing:1px; }
+QPushButton#section { background:transparent; border:none; border-bottom:1px solid #3c3c3e; border-radius:0;
+    color:#b8b8b8; font-size:10px; letter-spacing:1px; text-align:left; padding:5px 0 3px 0; }
+QPushButton#section:hover { color:#ffffff; }
+QPushButton#chip { background:transparent; border:1px solid #3c3c3e; border-radius:3px; font-size:10px;
+    padding:1px 6px; color:#8a8a8a; }
+QPushButton#chip:checked { background:#2a3a4c; color:%(accent)s; }
 QFrame#timebar { background:rgba(20,28,20,170); border-radius:8px; }
 QToolButton, QPushButton { background:#2f2f31; border:1px solid #3c3c3e; border-radius:4px; padding:3px 8px; }
 QPushButton:hover, QToolButton:hover { background:#3a3a3d; }
@@ -238,6 +370,13 @@ def make_icon(kind):
             for y in (6, 11, 16):
                 p.drawLine(9, y, 19, y)
                 p.fillRect(QRectF(2.5, y - 2, 4, 4), QColor(color))
+        elif kind == "world":  # sun over the horizon
+            p.drawLine(3, 17, 19, 17)
+            p.drawArc(QRectF(6.5, 8.5, 9, 9), 0, 180 * 16)
+            for dx, dy in ((-7, -1), (-5, -6), (0, -8), (5, -6), (7, -1)):
+                p.drawLine(
+                    QPointF(11 + dx * 0.8, 13 + dy * 0.8), QPointF(11 + dx, 13 + dy)
+                )
         elif kind == "globe":
             p.drawEllipse(QPointF(11, 11), 7.5, 7.5)
             p.drawEllipse(QPointF(11, 11), 3.2, 7.5)
@@ -480,11 +619,16 @@ class RenderView(QOpenGLWidget):
 
     def layout_overlays(self):
         r = self._rect()
+        # popups stop above the bottom bar (time of day), which would hide their last rows
+        bottom = r.bottom()
+        for w, anchor in self.overlays:
+            if anchor == "bottom" and w.isVisible():
+                bottom = min(bottom, r.bottom() - 10 - w.sizeHint().height())
         for w, anchor in self.overlays:
             if not w.isVisible():
                 continue
             if isinstance(w, Popup):
-                w.fit(int(r.height() - 16))
+                w.fit(int(r.width() - 16), int(bottom - r.top() - 16))
             else:
                 w.adjustSize()
             if anchor == "left":
@@ -834,6 +978,8 @@ class ParamSlider(QWidget):
             text = "%.1f°" % val
         elif self.fmt == "int":
             text = "%d" % round(val)
+        elif self.fmt == "nm":
+            text = "Off" if val < 1 else "%d nm" % round(val)
         elif self.fmt == "shadow":
             text = "Off" if val < 0.05 else "%.1f" % val
         else:
@@ -847,8 +993,46 @@ class ParamSlider(QWidget):
         self._show(val)
 
 
+class Section(QWidget):
+    """A collapsible group of controls in a panel: a header that shows or hides them."""
+
+    toggled = pyqtSignal(str, bool)
+
+    def __init__(self, name, title, expanded):
+        super().__init__()
+        self.name, self.title = name, title
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        self.head = QPushButton()
+        self.head.setObjectName("section")
+        self.head.setCheckable(True)
+        self.head.setChecked(expanded)
+        self.head.toggled.connect(self._toggle)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(6, 0, 0, 6)
+        lay.addWidget(self.head)
+        lay.addWidget(self.body)
+        self._show(expanded)
+
+    def _show(self, on):
+        self.head.setText(("▾  " if on else "▸  ") + self.title)
+        self.body.setVisible(on)
+        self.layout().activate()  # the panel measures the new size right away
+
+    def _toggle(self, on):
+        self._show(on)
+        self.toggled.emit(self.name, on)
+
+
 class Popup(QFrame):
-    """Overlay panel: a header plus a body that scrolls when it is taller than the preview."""
+    """Overlay panel: a header plus a body. When the body is taller than the preview it flows into
+    side-by-side columns, as many as fit the preview's width, and scrolls beyond that.
+    """
+
+    COLUMN_WIDTH = 240  # least width of a column of controls
+    COLUMN_GAP = 18
 
     def __init__(self, title, parent, reset=None):
         super().__init__(parent)
@@ -869,8 +1053,17 @@ class Popup(QFrame):
         lay.addLayout(head)
         self.body = QWidget()
         self.body.setObjectName("popupBody")
-        self.body_layout = QVBoxLayout(self.body)
-        self.body_layout.setContentsMargins(0, 0, 6, 0)
+        # Columns side by side, COLUMN_GAP apart (spacer items: a spacing set on their layout would be
+        # inherited by every row inside the columns). Inside a vertical layout, so the rows keep the
+        # style's vertical spacing, as before there were columns.
+        outer = QVBoxLayout(self.body)
+        outer.setContentsMargins(0, 0, 6, 0)
+        row = self._row = QHBoxLayout()
+        outer.addLayout(row)
+        # the controls are added to the first column; fit() spreads them over the others
+        self.columns = [QVBoxLayout()]
+        row.addLayout(self.columns[0])
+        self.body_layout = self.columns[0]
         self.scroll = QScrollArea()
         self.scroll.setObjectName("popupScroll")
         self.scroll.setWidgetResizable(True)
@@ -881,8 +1074,9 @@ class Popup(QFrame):
         lay.addWidget(self.scroll)
         self._head = head
 
-    def fit(self, max_height):
-        """Size to the content, capped at max_height (the body scrolls beyond that)."""
+    def fit(self, max_width, max_height):
+        """Size to the content, at most max_width x max_height: in as few columns as show all of it,
+        and as many as fit if none do (the body scrolls beyond that)."""
         m = self.layout().contentsMargins()
         chrome = (
             m.top()
@@ -890,13 +1084,73 @@ class Popup(QFrame):
             + self._head.sizeHint().height()
             + self.layout().spacing()
         )
+        room = max_width - m.left() - m.right() - 6 + self.COLUMN_GAP
+        most = max(1, room // (self.COLUMN_WIDTH + self.COLUMN_GAP))
+        self._flow(most, max_height - chrome - 2)
         content = self.body.sizeHint()
         h = min(chrome + content.height() + 2, max_height)
         scrolling = h < chrome + content.height() + 2
         bar = self.scroll.verticalScrollBar().sizeHint().width() if scrolling else 0
-        self.setFixedSize(
-            content.width() + m.left() + m.right() + bar, max(h, chrome + 40)
+        n = len(self.columns)
+        width = max(
+            content.width(), n * self.COLUMN_WIDTH + (n - 1) * self.COLUMN_GAP + 6
         )
+        self.setFixedSize(width + m.left() + m.right() + bar, max(h, chrome + 40))
+
+    def _flow(self, most, height):
+        """Spread the controls, in order, over the fewest columns (at most `most`) that fit
+        `height`, as even as the controls allow. If `most` are not enough, they scroll.
+        """
+        items = []
+        for column in self.columns:
+            while column.count():
+                item = column.takeAt(0)
+                if (
+                    item.spacerItem() is None
+                ):  # the stretch ending each column is added again
+                    items.append(item)
+        gap = self.columns[0].spacing()
+        sizes = [0 if i.isEmpty() else i.sizeHint().height() + gap for i in items]
+
+        def split(limit):
+            cols, used = [[]], 0
+            for item, size in zip(items, sizes):
+                if cols[-1] and used + size > limit + gap:
+                    cols.append([])
+                    used = 0
+                cols[-1].append(item)
+                used += size
+            return cols
+
+        # as many columns as it takes to fit (at most `most`), then evened out
+        count = min(len(split(height)), most)
+        limit = sum(sizes) / count
+        while len(cols := split(limit)) > count:
+            limit += max(gap, 1)
+        row = self._row
+        while len(self.columns) < len(cols):
+            self.columns.append(QVBoxLayout())
+            row.addSpacing(self.COLUMN_GAP)
+            row.addLayout(self.columns[-1])
+        while len(self.columns) > len(cols):
+            column = self.columns.pop()
+            row.removeItem(column)
+            column.deleteLater()
+            row.takeAt(row.count() - 1)  # its spacer
+        for column, col_items in zip(self.columns, cols):
+            for item in col_items:
+                # addLayout / addWidget, not addItem: they make the column the parent again, from
+                # which rows inherit their spacing
+                if item.layout() is not None:
+                    column.addLayout(item.layout())
+                elif item.widget() is not None:
+                    column.addWidget(item.widget())
+                else:
+                    column.addItem(item)
+            column.addStretch(1)
+        # the outer layouts cache their size hints: drop them, fit() measures right after this
+        row.invalidate()
+        self.body.layout().invalidate()
 
 
 def popup(title, parent, reset=None):
@@ -920,12 +1174,20 @@ class ZPickerDocker(DockWidget):
         self.params = dict(scene.DEFAULTS)
         self.base = BASE_DEFAULT
         self.active, self.time_t, self.mode_name = 0, 0.2, "HSB"
-        self.ui = {"time_bar": True, "icons": True, "light": 1, "channels": True}
+        self.ui = {
+            "time_bar": True,
+            "icons": True,
+            "light": 1,
+            "channels": True,
+            "sections": {},  # section name -> expanded
+        }
         self._hue = 0.0
         self._busy = False
         self._load_state()
 
         self.param_sliders = {}
+        self.switches = {}  # param key -> QCheckBox
+        self.color_btns = {}  # param key -> swatch QPushButton
 
         # ---- toolbar
         bar = QFrame()
@@ -933,7 +1195,8 @@ class ZPickerDocker(DockWidget):
         bl = QHBoxLayout(bar)
         bl.setContentsMargins(6, 3, 6, 3)
         bl.setSpacing(2)
-        self.btn_mat = tool_button("material", "Material")
+        self.btn_mat = tool_button("material", "Material (Principled BSDF)")
+        self.btn_render = tool_button("world", "Render & world")
         self.btn_time = tool_button("time", "Time of day bar")
         self.btn_flat = tool_button("albedo", "Albedo view (unlit flat colour)")
         self.btn_channels = tool_button(
@@ -941,7 +1204,13 @@ class ZPickerDocker(DockWidget):
         )
         self.btn_lights = tool_button("bulb", "Lights")
         self.btn_shape = tool_button("globe", "Select shape")
-        for b in (self.btn_mat, self.btn_time, self.btn_flat, self.btn_channels):
+        for b in (
+            self.btn_mat,
+            self.btn_render,
+            self.btn_time,
+            self.btn_flat,
+            self.btn_channels,
+        ):
             bl.addWidget(b)
         bl.addStretch(1)
         for b in (self.btn_lights, self.btn_shape):
@@ -956,11 +1225,13 @@ class ZPickerDocker(DockWidget):
         self.view.picked.connect(self._on_pick)
         lay.addWidget(self.view, 1)
         self._build_material_popup()
+        self._build_render_popup()
         self._build_lights_popup()
         self._build_shape_popup()
         self._build_time_bar()
         self.popups = {
             self.btn_mat: self.mat_popup,
+            self.btn_render: self.render_popup,
             self.btn_lights: self.lights_popup,
             self.btn_shape: self.shape_popup,
         }
@@ -1051,37 +1322,95 @@ class ZPickerDocker(DockWidget):
 
     def _build_material_popup(self):
         self.mat_popup, pl = popup("MATERIAL", self.view, self._reset_material)
-        for key, title, fmt in MATERIAL:
-            ps = ParamSlider(key, title, fmt)
-            ps.changed.connect(lambda k, v: self._set_param(k, v))
-            self.param_sliders[key] = ps
-            pl.addWidget(ps)
         row = QHBoxLayout()
-        label = QLabel("ANTI-ALIASING")
+        label = QLabel("BASE COLOR")
         label.setObjectName("head")
-        self.aa_sw = QCheckBox()
-        self.aa_sw.setToolTip("Smooth edges by rendering 4 samples per pixel (slower)")
-        self.aa_sw.toggled.connect(lambda on: self._set_param("aa", bool(on)))
-        row.addWidget(label, 1)
-        row.addWidget(self.aa_sw)
-        pl.addLayout(row)
-        row = QHBoxLayout()
-        label = QLabel("GLOBAL ILLUMINATION")
-        label.setObjectName("head")
-        self.gi_sw = QCheckBox()
-        self.gi_sw.setToolTip(
-            "Path-traced bounce light and colour bleeding. Refines for ~1-2 s after each change;\n"
-            "toon shading and albedo view use the fast renderer instead."
+        self.base_btn = QPushButton()
+        self.base_btn.setFixedSize(42, 18)
+        self.base_btn.setToolTip(
+            "The picked colour: click to edit it with the colour sliders"
         )
-        self.gi_sw.toggled.connect(lambda on: self._set_param("gi", bool(on)))
+        self.base_btn.clicked.connect(lambda: self._select_slot(0))
         row.addWidget(label, 1)
-        row.addWidget(self.gi_sw)
+        row.addWidget(self.base_btn)
         pl.addLayout(row)
-        for key, title, fmt in GI_SLIDERS:
-            ps = ParamSlider(key, title, fmt)
-            ps.changed.connect(lambda k, v: self._set_param(k, v))
-            self.param_sliders[key] = ps
-            pl.addWidget(ps)
+        self._add_rows(pl, MATERIAL_TOP)
+        self._add_sections(pl, MATERIAL_SECTIONS)
+        self._register_overlay(self.mat_popup, "left")
+
+    def _build_render_popup(self):
+        self.render_popup, pl = popup("RENDER & WORLD", self.view, self._reset_render)
+        self._add_sections(pl, RENDER_SECTIONS)
+        self._register_overlay(self.render_popup, "left")
+
+    def _add_sections(self, layout, sections):
+        sections_ui = self.ui.setdefault("sections", {})
+        for name, title, rows in sections:
+            sec = Section(name, title, sections_ui.get(name, name in SECTIONS_OPEN))
+            sec.toggled.connect(self._on_section)
+            self._add_rows(sec.body_layout, rows)
+            layout.addWidget(sec)
+
+    def _on_section(self, name, on):
+        self.ui["sections"][name] = on
+        self.view.layout_overlays()
+        self._save_state()
+
+    def _add_rows(self, layout, rows):
+        """Add panel rows (see MATERIAL_TOP) to `layout`."""
+        for row in rows:
+            if row[0] == "switch":
+                self._add_switch(layout, row[1], row[2])
+            elif row[0] == "color":
+                self._add_color(layout, row[1], row[2])
+            elif row[0] == "tonemap":
+                self._add_tonemap(layout)
+            elif row[0] == "hdri":
+                self._add_hdri(layout)
+            else:
+                key, title, fmt = row
+                ps = ParamSlider(key, title, fmt)
+                ps.setToolTip(TIPS.get(key, ""))
+                ps.changed.connect(lambda k, v: self._set_param(k, v))
+                self.param_sliders[key] = ps
+                layout.addWidget(ps)
+
+    def _add_switch(self, layout, key, title):
+        row = QHBoxLayout()
+        label = QLabel(title)
+        label.setObjectName("head")
+        sw = QCheckBox()
+        sw.setToolTip(TIPS.get(key, ""))
+        sw.toggled.connect(lambda on: self._set_param(key, bool(on)))
+        self.switches[key] = sw
+        row.addWidget(label, 1)
+        row.addWidget(sw)
+        layout.addLayout(row)
+
+    def _add_color(self, layout, key, title):
+        row = QHBoxLayout()
+        label = QLabel(title)
+        label.setObjectName("head")
+        btn = QPushButton()
+        btn.setFixedSize(42, 18)
+        btn.setToolTip(TIPS.get(key, ""))
+        btn.clicked.connect(lambda: self._pick_param_color(key))
+        self.color_btns[key] = btn
+        row.addWidget(label, 1)
+        if scene.DEFAULTS[key] == "":  # "" = the base colour
+            base = QPushButton("Base")
+            base.setObjectName("chip")
+            base.setCheckable(True)
+            base.setToolTip("Use the base colour")
+            base.clicked.connect(
+                lambda on: self._set_param(key, "" if on else self.base)
+            )
+            self.color_btns[key + "/base"] = base
+            row.addWidget(base)
+        row.addWidget(btn)
+        layout.addLayout(row)
+
+    def _add_tonemap(self, layout):
         row = QHBoxLayout()
         label = QLabel("TONE MAPPING")
         label.setObjectName("head")
@@ -1097,7 +1426,9 @@ class ZPickerDocker(DockWidget):
         )
         row.addWidget(label, 1)
         row.addWidget(self.tone_box)
-        pl.addLayout(row)
+        layout.addLayout(row)
+
+    def _add_hdri(self, layout):
         row = QHBoxLayout()
         label = QLabel("HDRI")
         label.setObjectName("head")
@@ -1117,13 +1448,7 @@ class ZPickerDocker(DockWidget):
         row.addWidget(self.hdri_label, 1)
         row.addWidget(load)
         row.addWidget(clear)
-        pl.addLayout(row)
-        for key, title, fmt in ENV_SLIDERS:
-            ps = ParamSlider(key, title, fmt)
-            ps.changed.connect(lambda k, v: self._set_param(k, v))
-            self.param_sliders[key] = ps
-            pl.addWidget(ps)
-        self._register_overlay(self.mat_popup, "left")
+        layout.addLayout(row)
 
     def _load_hdri(self):
         start = os.path.dirname(self.params["hdri"]) if self.params["hdri"] else ""
@@ -1134,9 +1459,19 @@ class ZPickerDocker(DockWidget):
             self._set_param("hdri", path)
 
     def _reset_material(self):
-        for key, _t, _f in MATERIAL + GI_SLIDERS + ENV_SLIDERS:
-            self.params[key] = scene.DEFAULTS[key]
-        for key in ("tonemap", "hdri"):
+        self._reset(
+            MATERIAL_TOP + sum((rows for _n, _t, rows in MATERIAL_SECTIONS), ())
+        )
+
+    def _reset_render(self):
+        self._reset(sum((rows for _n, _t, rows in RENDER_SECTIONS), ()))
+
+    def _reset(self, rows):
+        """Set the params of panel `rows` back to their defaults."""
+        for (
+            row
+        ) in rows:  # sliders, ("tonemap",) and ("hdri",) start with their param's key
+            key = row[1] if row[0] in ("switch", "color") else row[0]
             self.params[key] = scene.DEFAULTS[key]
         self._sync_ui()
         self._schedule()
@@ -1220,25 +1555,10 @@ class ZPickerDocker(DockWidget):
             b.clicked.connect(lambda _=False, s=s: self._set_shape(s))
             self.shape_btns[s] = b
             pl.addWidget(b)
-        row = QHBoxLayout()
-        label = QLabel("FLAT FACES")
-        label.setObjectName("head")
-        self.faceted_sw = QCheckBox()
-        self.faceted_sw.setToolTip(
-            "Shade the shapes with flat faces (low-poly look) instead of smoothly.\n"
-            "Models use their own triangles; the other shapes use the Facets count."
+        self._add_switch(pl, "faceted", "FLAT FACES")
+        self.switches["faceted"].setToolTip(
+            "Shade each triangle with its own flat normal (low-poly look) instead of smoothly"
         )
-        self.faceted_sw.toggled.connect(lambda on: self._set_param("faceted", bool(on)))
-        row.addWidget(label, 1)
-        row.addWidget(self.faceted_sw)
-        pl.addLayout(row)
-        ps = ParamSlider("facets", "FACETS", "int")
-        ps.setToolTip(
-            "How many flat faces go around the built-in shapes (with Flat faces on)"
-        )
-        ps.changed.connect(lambda k, v: self._set_param(k, v))
-        self.param_sliders["facets"] = ps
-        pl.addWidget(ps)
         ps = ParamSlider("rotation", "ROTATION", "deg")
         ps.setToolTip("Turn the shapes about the vertical axis")
         ps.changed.connect(lambda k, v: self._set_param(k, v))
@@ -1309,6 +1629,9 @@ class ZPickerDocker(DockWidget):
         self.params.update(
             {k: v for k, v in s.get("params", {}).items() if k in scene.DEFAULTS}
         )
+        # a shape saved before it was removed
+        if self.params["shape"] not in scene.SHAPES:
+            self.params["shape"] = scene.DEFAULTS["shape"]
         self.base = s.get("base", self.base)
         self.active = min(s.get("active", 0), len(SLOTS) - 1)
         self.time_t = s.get("time", self.time_t)
@@ -1350,9 +1673,15 @@ class ZPickerDocker(DockWidget):
         for key, ps in self.param_sliders.items():
             ps.set_value(self.params[key])
         self._sync_lights()
-        self.aa_sw.setChecked(bool(self.params["aa"]))
-        self.gi_sw.setChecked(bool(self.params["gi"]))
-        self.faceted_sw.setChecked(bool(self.params["faceted"]))
+        for key, sw in self.switches.items():
+            sw.setChecked(bool(self.params[key]))
+        for key, btn in self.color_btns.items():
+            if key.endswith("/base"):
+                btn.setChecked(self.params[key[:-5]] == "")
+            else:
+                color = self.params[key] or self.base
+                btn.setStyleSheet("background:%s; border:1px solid #111;" % color)
+        self.base_btn.setStyleSheet("background:%s; border:1px solid #111;" % self.base)
         tone = self.tone_box.findData(self.params["tonemap"])
         self.tone_box.setCurrentIndex(max(tone, 0))
         self.btn_channels.setChecked(self.ui["channels"])
@@ -1531,7 +1860,8 @@ class ZPickerDocker(DockWidget):
         self._set_param("shape", shape)
 
     def _pick_param_color(self, key):
-        qc = QColorDialog.getColor(QColor(self.params[key]), self, key)
+        start = QColor(self.params[key] or self.base)  # "" = the base colour
+        qc = QColorDialog.getColor(start, self, key)
         if qc.isValid():
             self._set_param(key, qc.name())
 

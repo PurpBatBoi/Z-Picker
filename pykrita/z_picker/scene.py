@@ -6,22 +6,9 @@ All colours in `params` are "#rrggbb" sRGB strings; shading happens in linear li
 
 import math
 
-SHAPES = (
-    "sphere",
-    "egg",
-    "cube",
-    "cylinder",
-    "torus",
-    "pyramid",
-    "planes_head",
-    "wolf_head",
-)
-SHAPE_LABELS = {
-    "planes_head": "Planes of the Head",
-    "wolf_head": "Wolf Head",
-}  # others: capitalised
-# Mesh shapes: signed distance grids in meshes/, baked from models by tools/bake_mesh_sdf.py.
-MESH_SHAPES = {"planes_head": "planes_head.npz", "wolf_head": "wolf_head.npz"}
+# Every shape is a triangle mesh, meshes/<name>.npz, prepared from a model by tools/prep_mesh.py.
+SHAPES = ("sphere", "sphere_low")
+SHAPE_LABELS = {"sphere_low": "Low-poly sphere"}  # others: capitalised
 
 LIGHT_COUNT = 4
 # Per-light settings, stored flat as "l<n>_<field>" (n = 1..4) so they persist and interpolate like any param.
@@ -100,42 +87,65 @@ DEFAULTS = {
     "sky_top": "#1e78ff",
     "sky_horizon": "#a8d8ff",
     "ground": "#7fc46a",
-    "ambient": 0.40,  # sky/ground fill strength
-    "specular": 0.45,
+    # ---- material, after Blender's Principled BSDF (the base colour is the picked colour)
+    "metallic": 0.0,  # 0 = dielectric (paint, plastic), 1 = metal: reflects in its own colour
     "roughness": 0.35,
-    "wrap": 0.15,  # soft diffuse wrap (skin/clay feel)
-    "sss": 0.25,  # subsurface scattering: share of diffuse light that travels under the surface
+    "ior": 1.5,  # index of refraction: dielectric reflectance and transmission bending
+    "alpha": 1.0,  # 0 = invisible: see-through without bending light
+    "thin_wall": False,  # transmission through a thin shell: no bending, as a bubble or window
+    "diffuse_rough": 0.0,  # Oren-Nayar roughness of the diffuse light (0 = Lambert)
+    "wrap": 0.15,  # soft diffuse wrap past the terminator (skin/clay feel; not in Blender)
+    "sss": 0.25,  # subsurface weight: share of diffuse light that travels under the surface
     "sss_radius": 0.15,  # how far light travels inside (scene units; the shapes are 2 tall)
-    "exposure": 1.0,
-    "fog": 0.0,
-    "reflect": 0.0,
+    "specular": 0.5,  # specular IOR level: 0.5 = the IOR's reflectance, 0 none, 1 twice it
+    "spec_tint": "#ffffff",  # colour of the dielectric specular reflection
+    "glass": 0.0,  # transmission weight: 1 = clear glass tinted by the base colour
+    "glass_density": 1.0,  # how deep the base colour gets through the shape's full height
+    "coat": 0.0,  # clear coat weight: a glossy layer on top of everything else
+    "coat_rough": 0.03,
+    "coat_ior": 1.5,
+    "coat_tint": "#ffffff",  # colour of the coat, which tints everything beneath it
+    "sheen": 0.0,  # sheen weight: velvet / dust glow at grazing angles
+    "sheen_rough": 0.5,
+    "sheen_tint": "#ffffff",
+    "emission": 0.0,  # emission strength (GI: the shapes light the scene)
+    "emission_color": "",  # "" = the base colour
+    "film": 0.0,  # thin film thickness in nanometres (0 = none): soap-bubble iridescence
+    "film_ior": 1.33,
+    # toon shading: the direct light split into flat bands; ambient and bounce light stay smooth
     "toon": 0.0,
-    "toon_bands": 2,  # tones the toon shader splits the light into (2 = lit / shadow)
-    "ao": 1.0,  # ambient occlusion strength (0 = off)
+    "toon_bands": 2,  # tones the direct light is split into (2 = lit / shadow)
+    "toon_soft": 0.0,  # band edge softness: 0 = hard
+    "toon_pos": 0.7,  # where the band edges sit: edge k of N at toon_pos * k / N of full light
+    "toon_shadow": "#898989",  # colour of the deepest band, times the light (grey = darker light)
+    "toon_spec_size": 0.35,  # toon highlight size (as a roughness)
+    "toon_spec_hard": 1.0,  # toon highlight edge: 1 = hard
+    "toon_rim": 0.45,  # toon rim band width
+    # ---- render
+    "exposure": 1.0,
+    "tonemap": "soft",  # one of TONEMAPS
     "aa": True,  # 2x2 supersampled anti-aliasing
     "gi": False,  # global illumination: progressive path tracing when idle
-    "flat": False,  # albedo view: unlit flat colours
-    "faceted": False,  # flat faces instead of smooth shading (models: their triangles)
-    "facets": 16,  # built-in shapes' flat faces: cells around the shape (rounded to a multiple of 4)
-    "rotation": 0.0,  # degrees the shapes are turned about the vertical axis
-    "metallic": 0.0,  # 0 = dielectric (paint, plastic), 1 = metal: reflects in its own colour
-    "glass": 0.0,  # transparency: 1 = clear glass tinted by the shape colour
-    "ior": 1.5,  # glass index of refraction (water 1.33, glass 1.5, diamond 2.42)
-    "glass_density": 1.0,  # how deep the glass colour gets through the shape's full height
-    "hdri": "",  # path of a Radiance .hdr environment image; "" = the gradient sky
-    "hdri_strength": 1.0,
-    "hdri_rotation": 0.0,  # degrees
-    "emission": 0.0,  # the shapes glow in their own colour (GI: and light the scene)
-    "ground_reflect": 0.0,  # ground plane reflectivity
-    "ground_rough": 0.3,  # ground plane roughness (blur of its reflection)
-    "tonemap": "soft",  # one of TONEMAPS
-    # global illumination only
     "gi_samples": 256,  # samples per pixel before refinement stops
     "gi_bounces": 4,  # light bounces per path
     "gi_clamp": 16.0,  # brightest a single path may be: removes rare bright speckles (fireflies)
     "gi_denoise": 0.5,  # edge-preserving smoothing of the noise while samples add up
     "dof_aperture": 0.0,  # lens radius: 0 = everything sharp
     "dof_focus": 5.3,  # distance from the camera that is in focus (5.3 = front of the main shape)
+    "flat": False,  # albedo view: unlit flat colours
+    # ---- world
+    "hdri": "",  # path of a Radiance .hdr environment image; "" = the gradient sky
+    "hdri_strength": 1.0,
+    "hdri_rotation": 0.0,  # degrees
+    "ambient": 0.40,  # sky/ground fill strength
+    "ao": 1.0,  # ambient occlusion strength (0 = off)
+    "fog": 0.0,
+    "ground_on": True,  # the ground plane; off: the shapes float in the sky
+    "ground_reflect": 0.0,  # ground plane reflectivity
+    "ground_rough": 0.3,  # ground plane roughness (blur of its reflection)
+    # ---- shape
+    "faceted": False,  # flat faces: each triangle's own normal instead of smooth normals
+    "rotation": 0.0,  # degrees the shapes are turned about the vertical axis
 }
 # Tone mapping: "soft" = linear with a gentle highlight roll-off, "agx" = AgX (filmic, keeps
 # saturated highlights from skewing hue), "aces" = ACES fitted curve (contrasty, filmic).
@@ -145,35 +155,47 @@ for _n, _light in enumerate(LIGHT_DEFAULTS, 1):
 
 # (min, max) used by the UI and for clamping.
 RANGES = {
-    "ambient": (0, 1.5),
-    "specular": (0, 1.5),
-    "roughness": (0.05, 1),
+    "metallic": (0, 1),
+    "roughness": (0, 1),
+    "ior": (1.0, 3.0),
+    "alpha": (0, 1),
+    "diffuse_rough": (0, 1),
     "wrap": (0, 1),
     "sss": (0, 1),
     "sss_radius": (0.01, 1),
-    "exposure": (0.3, 2.5),
-    "ao": (0, 2),
-    "fog": (0, 1),
-    "reflect": (0, 1),
+    "specular": (0, 1),
+    "glass": (0, 1),
+    "glass_density": (0, 4),
+    "coat": (0, 1),
+    "coat_rough": (0, 1),
+    "coat_ior": (1.0, 3.0),
+    "sheen": (0, 1),
+    "sheen_rough": (0, 1),
+    "emission": (0, 4),
+    "film": (0, 1500),
+    "film_ior": (1.0, 3.0),
     "toon": (0, 1),
     "toon_bands": (2, 6),
-    "rotation": (-180, 180),
-    "facets": (8, 48),
-    "emission": (0, 4),
-    "metallic": (0, 1),
-    "glass": (0, 1),
-    "ior": (1.0, 2.5),
-    "glass_density": (0, 4),
-    "hdri_strength": (0, 4),
-    "hdri_rotation": (-180, 180),
-    "gi_denoise": (0, 1),
-    "ground_reflect": (0, 1),
-    "ground_rough": (0.05, 1),
+    "toon_soft": (0, 1),
+    "toon_pos": (0.2, 1.4),
+    "toon_spec_size": (0.05, 1),
+    "toon_spec_hard": (0, 1),
+    "toon_rim": (0, 1),
+    "exposure": (0.3, 2.5),
     "gi_samples": (64, 2048),
     "gi_bounces": (1, 8),
     "gi_clamp": (1, 64),
+    "gi_denoise": (0, 1),
     "dof_aperture": (0, 0.3),
     "dof_focus": (2, 20),
+    "hdri_strength": (0, 4),
+    "hdri_rotation": (-180, 180),
+    "ambient": (0, 1.5),
+    "ao": (0, 2),
+    "fog": (0, 1),
+    "ground_reflect": (0, 1),
+    "ground_rough": (0.05, 1),
+    "rotation": (-180, 180),
 }
 for _n in range(1, LIGHT_COUNT + 1):
     RANGES.update({lkey(_n, f): r for f, r in LIGHT_RANGES.items()})
@@ -189,14 +211,6 @@ OBJECTS = (
     ((-0.6, 1.0, 0.0), 1.0, 0.0),  # main subject: in front of the depth fog
     ((3.0, 1.0, 9.0), 1.0, 0.0),  # far object: inside the fog
 )
-
-# The shapes' own yaw in degrees, so their edges catch the light.
-_SHAPE_YAW = {"cube": 30.0, "torus": 35.0, "pyramid": 30.0}
-
-
-def shape_yaw(p):
-    """Yaw in degrees the shapes are drawn at: the shape's own angle plus the rotation slider."""
-    return _SHAPE_YAW.get(p["shape"], 0.0) + p["rotation"]
 
 
 def hex_to_linear(h):
