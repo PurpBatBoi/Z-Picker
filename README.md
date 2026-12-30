@@ -9,10 +9,12 @@ lit colour.
 
 - Shapes: triangle meshes (a sphere, a low-poly sphere and Suzanne, the Blender monkey),
   ray-traced on the GPU. They can be rotated and shown with flat faces.
-- Materials: modelled on Blender's Principled BSDF. Metallic, roughness, IOR and alpha, plus
-  diffuse, subsurface, specular, transmission (with thin walls), coat, sheen, emission and thin film
-  sections. Also toon shading, with its own shadow colour, bands, highlight and rim, and an albedo
-  view. The shaders compile only the features a material uses.
+- Materials: modelled on Blender's Principled BSDF. Metallic, surface and diffuse roughness, IOR,
+  alpha, RGB subsurface radius/scale/anisotropy, GGX or Multiscatter GGX specular with anisotropy
+  and rotation, transmission (with thin walls), coat, sheen, emission and thin film. Normal maps
+  are omitted; anisotropy uses a generated tangent. Also toon shading, with its own shadow colour,
+  bands, highlight and rim, and an albedo view. The shaders compile only the features a material
+  uses.
 - Lighting: four lights with colour, power, direction, softness and size; sky and ground colours;
   ambient occlusion; fog; HDRI environment images (Radiance `.hdr`).
 - Render & world panel: exposure, three tone mappings (soft, AgX, ACES), anti-aliasing, the ground

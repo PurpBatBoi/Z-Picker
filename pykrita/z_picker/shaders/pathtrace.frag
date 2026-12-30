@@ -32,9 +32,17 @@ vec3 coneDir(vec3 axis, float spread) {  // random direction within a small cone
 vec3 visible(vec3 p, vec3 dir) {
     return objectsHit(p, dir, 1e9, true, true, 1, false).kind == 1 ? shadowThrough() : vec3(1.0);
 }
-vec3 sphereDir() {  // uniform random direction
-    float z = 2.0 * rnd() - 1.0, r = sqrt(max(1.0 - z * z, 0.0)), phi = 6.2831853 * rnd();
-    return vec3(r * cos(phi), r * sin(phi), z);
+vec3 subsurfaceDir(vec3 axis, float g) {  // Henyey-Greenstein: positive g favors forward scattering
+    float u = rnd(), c;
+    if (abs(g) < 1e-3) c = 1.0 - 2.0 * u;
+    else {
+        float q = (1.0 - g * g) / (1.0 - g + 2.0 * g * u);
+        c = clamp((1.0 + g * g - q * q) / (2.0 * g), -1.0, 1.0);
+    }
+    float s = sqrt(max(1.0 - c * c, 0.0)), phi = 6.2831853 * rnd();
+    vec3 t1, t2;
+    basis(axis, t1, t2);
+    return normalize(axis * c + s * (t1 * cos(phi) + t2 * sin(phi)));
 }
 // Single-scattering albedo that gives multiple-scattering albedo a (Chiang et al. 2016 fit), so the
 // walk's overall colour matches the shape colour.
@@ -48,7 +56,7 @@ vec3 ssAlbedo(vec3 a) {
 // three (spectral MIS). Returns false if the light was absorbed; else p and nOut are the exit point
 // and its normal, and thr carries the walk's colour.
 bool randomWalk(inout vec3 p, vec3 n, vec3 alb, inout vec3 thr, out vec3 nOut) {
-    vec3 sigmaT = 1.0 / sssMfp(alb);
+    vec3 sigmaT = 1.0 / sssMfp();
     vec3 sigmaS = sigmaT * ssAlbedo(alb);
     vec3 d = cosineDir(-n);
     p -= n * 0.005;
@@ -73,7 +81,7 @@ bool randomWalk(inout vec3 p, vec3 n, vec3 alb, inout vec3 thr, out vec3 nOut) {
         vec3 tr = exp(-sigmaT * s);
         thr *= sigmaS * tr / dot(sigmaT * tr, vec3(1.0 / 3.0));
         p += d * s;
-        d = sphereDir();
+        d = subsurfaceDir(d, sssAniso);
         float keep = max(thr.r, max(thr.g, thr.b));  // Russian roulette inside, too
         if (keep < 0.1) {
             if (rnd() > keep * 10.0) return false;
@@ -82,8 +90,10 @@ bool randomWalk(inout vec3 p, vec3 n, vec3 alb, inout vec3 thr, out vec3 nOut) {
     }
     return false;
 }
-vec3 glossyDir(vec3 r, vec3 n, float rgh) {  // mirror direction r blurred by roughness, kept above n
-    vec3 d = coneDir(r, rgh * rgh);
+vec3 glossyDir(vec3 r, vec3 n, float rgh, float anisotropy, float rotation) {
+    vec3 v = -reflect(r, n);
+    vec3 h = sampleGgxVndf(n, v, rgh, anisotropy, rotation, rnd(), rnd());
+    vec3 d = reflect(-v, h);
     return dot(d, n) > 0.0 ? d : r;
 }
 
@@ -127,7 +137,7 @@ vec3 tracePath(vec2 frag) {
         float ndv = clamp(dot(n, v), 1e-4, 1.0);
         float rgh = obj ? rough : groundRough;
         // same reflection share as the fast renderer
-        vec3 refl = envShare(surfaceFresnel(1.0, obj), surfaceFresnel(ndv, obj), ndv, rgh);
+        vec3 refl = obj ? baseEnvShare(ndv, rgh) : envShare(surfaceFresnel(1.0, false), surfaceFresnel(ndv, false), ndv, rgh);
         float trans = obj ? glass * (1.0 - metal) : 0.0;
         float kd = obj ? (1.0 - metal) * (1.0 - glass) : 1.0;  // diffuse share
 #if SSS
@@ -152,7 +162,7 @@ vec3 tracePath(vec2 frag) {
             for (int i = 0; i < 4; i++) {
                 if (dot(lcol[i], lcol[i]) <= 0.0) continue;
                 vec3 Ld = coneDir(ldir[i], lsize[i]);
-                bool clear = dot(n, Ld) > -wrapv
+                bool clear = dot(n, Ld) > 0.0
                            && objectsHit(shadowOrigin(pos, n, Ld, obj), Ld, 1e9, true, true, 1, false).kind == 0;
                 shadow[i] = clear ? 1.0 : 0.0;
             }
@@ -161,41 +171,67 @@ vec3 tracePath(vec2 frag) {
             direct = under * ((1.0 - refl) * lit.diffuse + lit.extra) + lit.coat;  // emission included
         }
 #endif
-        if (obj && !toonHit) rad += thr * under * emitCol;  // glowing shapes light the scene through the bounces
+        float sheenShare = 0.0;
+#if SHEEN
+        if (obj) sheenShare = clamp(sheenv * sheenAlbedo(ndv), 0.0, 1.0);
+#endif
+        if (obj && !toonHit) rad += thr * under * emitCol * (1.0 - sheenShare);
         for (int i = 0; i < 4 && !toonHit; i++) {
             if (dot(lcol[i], lcol[i]) <= 0.0) continue;
             // Every light casts ray-traced shadows. Its size (the cone its rays come from) sets the
             // penumbra: a point light gives a hard shadow, a large light a soft one.
             vec3 Ld = coneDir(ldir[i], lsize[i]);
             float ndl = dot(n, Ld), nl = clamp(ndl, 0.0, 1.0);
-            vec3 vis = ndl > -wrapv ? visible(shadowOrigin(pos, n, Ld, obj), Ld) : vec3(0.0);
-            float on = obj && diffRough > 0.0 ? orenNayar(Ld, v, ndl, ndv) : 1.0;
+            vec3 vis = ndl > 0.0 ? visible(shadowOrigin(pos, n, Ld, obj), Ld) : vec3(0.0);
             // diffuse; subsurface light is gathered where the random walk comes out instead
-            vec3 lit = alb * diffuse(ndl) * on * kd * (1.0 - refl) * (1.0 - sss);
+            float diffuse = diffRough > 0.0 ? diffuseRoughness(Ld, v, ndl, ndv) : 1.0;
+            vec3 lit = alb * nl * diffuse * kd * (1.0 - refl) * (1.0 - sss);
+            vec3 sheenDirect = vec3(0.0);
             if (obj) {
                 lit += (alb * 0.5 + 0.5) * lopt[i].z * pow(1.0 - ndv, 2.5) * nl;
                 vec3 h = normalize(Ld + v);
                 float ndh = clamp(dot(n, h), 0.0, 1.0), vdh = dot(v, h);
-                lit += baseFresnel(vdh) * ggx(nl, ndv, ndh, rough) * lopt[i].y;
+                lit += baseSpecular(n, Ld, v, h, nl, ndv, ndh, vdh) * lopt[i].y;
 #if SHEEN
-                lit += sheenTint * (sheenv * sheenLobe(nl, ndv, ndh));
+                sheenDirect += sheenTint * (sheenv * sheenLobe(nl, ndv, ndh));
 #endif
                 lit *= under;
 #if COAT
-                lit += coatv * schlick1(f0Of(coatIor), vdh) * ggx(nl, ndv, ndh, coatRough) * lopt[i].y;
+                float coatF = coatv * schlick1(f0Of(coatIor), vdh);
+                float coatSpec = coatF * ggx(nl, ndv, ndh, coatRough);
+                if (specMulti == 1)
+                    coatSpec += ggxMultipleDirect(
+                        nl, ndv, coatRough,
+                        vec3(coatv * (f0Of(coatIor) + (1.0 - f0Of(coatIor)) / 21.0))).x;
+                lit += coatSpec * lopt[i].y;
 #endif
             }
-            direct += lcol[i] * lit * vis;
+            lit *= 1.0 - sheenShare;
+            direct += lcol[i] * (lit + sheenDirect) * vis;
         }
+#if SHEEN
+        if (obj && !toonHit)
+            rad += thr * sheenTint * sheenv * sheenAlbedo(ndv) * ambientLight(n, 1.0);
+#endif
         rad += thr * direct;
         o = start;
+#if SHEEN
+        if (obj && !toonHit && sheenShare > 0.0 && rnd() < sheenShare) {
+            thr *= sheenTint;
+            d = cosineDir(n);
+            continue;
+        }
+#endif
 #if COAT
-        if (obj && coatv > 0.0) {  // the coat reflects its share; the rest goes on, tinted, beneath it
-            if (rnd() < coatv * schlick1(f0Of(coatIor), ndv)) {
-                d = glossyDir(reflect(d, n), n, coatRough);
+        if (obj && coatv > 0.0) {  // the coat reflects its share; the rest is absorbed and transmitted
+            float coatShare = coatSingle(ndv) + coatMulti(ndv);
+            if (rnd() < coatShare) {
+                d = rnd() < coatMulti(ndv) / max(coatShare, 1e-5)
+                    ? sampleCosineHemisphere(n, rnd(), rnd())
+                    : glossyDir(reflect(d, n), n, coatRough, 0.0, 0.0);
                 continue;
             }
-            thr *= mix(vec3(1.0), coatTint, coatv);
+            thr *= coatThrough(ndv);
         }
 #endif
         if (obj && rnd() < trans) {
@@ -204,12 +240,13 @@ vec3 tracePath(vec2 frag) {
             // the light through unbent, tinted at each wall.
             if (rnd() < dielectricFresnel(ndv)) {
                 thr *= specTint;
-                d = glossyDir(reflect(d, n), n, rgh);
+                d = glossyDir(reflect(d, n), n, rgh, specAniso, specRotation);
             } else if (thinWall == 1) {
                 thr *= sqrt(thinTint());
                 o = pos - n * SURFACE_BIAS;
             } else {
-                vec3 rd = coneDir(refract(d, n, 1.0 / ior), rgh * rgh);  // rough glass: frosted
+                vec3 microN = sampleGgxVndf(n, -d, rgh, 0.0, 0.0, rnd(), rnd());
+                vec3 rd = refract(d, microN, 1.0 / ior);
                 if (dot(rd, n) >= 0.0) rd = refract(d, n, 1.0 / ior);
                 vec3 p = pos - n * 0.005;
                 for (int k = 0; k < 6; k++) {
@@ -218,7 +255,10 @@ vec3 tracePath(vec2 frag) {
                     p += rd * hi.t;
                     thr *= glassTint(hi.t);
                     vec3 nOut = hi.n;
-                    vec3 outD = refract(rd, -nOut, ior);
+                    vec3 exitN = -nOut;
+                    vec3 exitMicro = sampleGgxVndf(exitN, -rd, rgh, 0.0, 0.0, rnd(), rnd());
+                    vec3 outD = refract(rd, exitMicro, ior);
+                    if (dot(outD, nOut) <= 0.0) outD = refract(rd, exitN, ior);
                     if (dot(outD, outD) == 0.0 || rnd() < dielectricFresnel(dot(outD, nOut))) {
                         rd = reflect(rd, -nOut);  // stays inside
                         p -= nOut * 0.005;
@@ -236,7 +276,12 @@ vec3 tracePath(vec2 frag) {
             float pm = clamp((refl.r + refl.g + refl.b) / 3.0, 0.0, 1.0);
             if (rnd() < pm) {
                 thr *= refl / pm;  // tinted for metals
-                d = glossyDir(reflect(d, n), n, rgh);
+                vec3 ms = obj ? baseMultiEnvironment(ndv, rgh) : vec3(0.0);
+                float pms = clamp(dot(ms, vec3(0.2126, 0.7152, 0.0722)) / pm, 0.0, 1.0);
+                d = rnd() < pms ? sampleCosineHemisphere(n, rnd(), rnd())
+                                : glossyDir(reflect(d, n), n, rgh,
+                                            obj ? specAniso : 0.0,
+                                            obj ? specRotation : 0.0);
             } else {
                 specular = false;
                 thr *= (obj ? (1.0 - metal) / (1.0 - trans) : 1.0) * (1.0 - refl) / (1.0 - pm);

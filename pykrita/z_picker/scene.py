@@ -90,17 +90,20 @@ DEFAULTS = {
     # ---- material, after Blender's Principled BSDF (the base colour is the picked colour)
     "metallic": 0.0,  # 0 = dielectric (paint, plastic), 1 = metal: reflects in its own colour
     "roughness": 0.35,
+    "diffuse_rough": 0.0,  # Blender's separate Diffuse > Roughness (Oren-Nayar) control
     "ior": 1.5,  # index of refraction: dielectric reflectance and transmission bending
     "alpha": 1.0,  # 0 = invisible: see-through without bending light
     "thin_wall": False,  # transmission through a thin shell: no bending, as a bubble or window
-    "diffuse_rough": 0.0,  # Oren-Nayar roughness of the diffuse light (0 = Lambert)
-    "wrap": 0.15,  # soft diffuse wrap past the terminator (skin/clay feel; not in Blender)
     "sss": 0.25,  # subsurface weight: share of diffuse light that travels under the surface
-    "sss_radius": 0.15,  # how far light travels inside (scene units; the shapes are 2 tall)
+    "sss_radius": "#ff7c59",  # RGB scattering radius, like Blender's Principled radius input
+    "sss_scale": 0.15,  # scale in scene units; the shapes are 2 units tall
+    "sss_anisotropy": 0.0,  # Henyey-Greenstein directionality; positive = forward scattering
     "specular": 0.5,  # specular IOR level: 0.5 = the IOR's reflectance, 0 none, 1 twice it
     "spec_tint": "#ffffff",  # colour of the dielectric specular reflection
+    "spec_distribution": "multi",  # GGX or energy-conserving Multiscatter GGX
+    "spec_anisotropy": 0.0,
+    "spec_rotation": 0.0,  # full turn at 1.0; uses a generated tangent because no tangent input exists
     "glass": 0.0,  # transmission weight: 1 = clear glass tinted by the base colour
-    "glass_density": 1.0,  # how deep the base colour gets through the shape's full height
     "coat": 0.0,  # clear coat weight: a glossy layer on top of everything else
     "coat_rough": 0.03,
     "coat_ior": 1.5,
@@ -150,6 +153,7 @@ DEFAULTS = {
 # Tone mapping: "soft" = linear with a gentle highlight roll-off, "agx" = AgX (filmic, keeps
 # saturated highlights from skewing hue), "aces" = ACES fitted curve (contrasty, filmic).
 TONEMAPS = ("soft", "agx", "aces")
+SPEC_DISTRIBUTIONS = ("ggx", "multi")
 for _n, _light in enumerate(LIGHT_DEFAULTS, 1):
     DEFAULTS.update({lkey(_n, f): _light[f] for f in LIGHT_FIELDS})
 
@@ -157,15 +161,16 @@ for _n, _light in enumerate(LIGHT_DEFAULTS, 1):
 RANGES = {
     "metallic": (0, 1),
     "roughness": (0, 1),
+    "diffuse_rough": (0, 1),
     "ior": (1.0, 3.0),
     "alpha": (0, 1),
-    "diffuse_rough": (0, 1),
-    "wrap": (0, 1),
     "sss": (0, 1),
-    "sss_radius": (0.01, 1),
+    "sss_scale": (0.0, 1.0),
+    "sss_anisotropy": (-0.9, 0.9),
     "specular": (0, 1),
+    "spec_anisotropy": (0, 1),
+    "spec_rotation": (0, 1),
     "glass": (0, 1),
-    "glass_density": (0, 4),
     "coat": (0, 1),
     "coat_rough": (0, 1),
     "coat_ior": (1.0, 3.0),
@@ -205,11 +210,9 @@ CAM_POS = (0.0, 1.5, -6.2)
 CAM_TARGET = (0.0, 0.95, 0.0)
 TAN_HALF_FOV = math.tan(math.radians(15.0))
 
-# (center, scale, yaw degrees) -- main object first (depth fog starts just behind it). y = scale so
-# shapes rest on y=0.
+# (center, scale, yaw degrees). y = scale so the shape rests on y=0.
 OBJECTS = (
-    ((-0.6, 1.0, 0.0), 1.0, 0.0),  # main subject: in front of the depth fog
-    ((3.0, 1.0, 9.0), 1.0, 0.0),  # far object: inside the fog
+    ((0.0, 1.0, -1.5), 1.0, 0.0),  # main subject: centered and closer to the camera
 )
 
 

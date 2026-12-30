@@ -95,27 +95,33 @@ MATERIAL_TOP = (
     ("alpha", "ALPHA", "pct"),
 )
 MATERIAL_SECTIONS = (
-    (
-        "diffuse",
-        "DIFFUSE",
-        (("diffuse_rough", "ROUGHNESS", "pct"), ("wrap", "SOFT WRAP", "pct")),
-    ),
+    ("diffuse", "DIFFUSE", (("diffuse_rough", "ROUGHNESS", "pct"),)),
     (
         "subsurface",
         "SUBSURFACE",
-        (("sss", "WEIGHT", "pct"), ("sss_radius", "RADIUS", "num2")),
+        (
+            ("sss", "WEIGHT", "pct"),
+            ("color", "sss_radius", "RADIUS"),
+            ("sss_scale", "SCALE", "num2"),
+            ("sss_anisotropy", "ANISOTROPY", "num2"),
+        ),
     ),
     (
         "specular",
         "SPECULAR",
-        (("specular", "IOR LEVEL", "pct"), ("color", "spec_tint", "TINT")),
+        (
+            ("distribution",),
+            ("specular", "IOR LEVEL", "pct"),
+            ("color", "spec_tint", "TINT"),
+            ("spec_anisotropy", "ANISOTROPY", "pct"),
+            ("spec_rotation", "ANISO ROTATION", "pct"),
+        ),
     ),
     (
         "transmission",
         "TRANSMISSION",
         (
             ("glass", "WEIGHT", "pct"),
-            ("glass_density", "COLOUR DEPTH", "num"),
             ("switch", "thin_wall", "THIN WALL"),
         ),
     ),
@@ -210,16 +216,19 @@ TIPS = {
     "metallic": "0 = paint, plastic, stone; 1 = metal: no diffuse light, reflects in the base colour",
     "roughness": "Blur of reflections and size of highlights. Below 30% the shapes' reflections are\n"
     "ray-traced (slower)",
+    "diffuse_rough": "Oren-Nayar rough diffuse response. Zero is Lambert; higher values flatten diffuse shading",
     "ior": "Index of refraction: how much the surface reflects head-on, and how glass bends light",
     "alpha": "Transparency: lower lets the background show through, unbent",
-    "diffuse_rough": "Rough diffuse (Oren-Nayar): flatter, dustier shading, like clay or the moon",
-    "wrap": "Light wrapping past the shadow edge (not in Blender): softer, skin/clay feel",
     "sss": "Share of the diffuse light that travels under the surface (skin, wax, jade)",
-    "sss_radius": "How far light travels inside before it comes out",
+    "sss_radius": "Scattering distance per RGB channel, like Blender's Subsurface Radius",
+    "sss_scale": "Scale applied to the RGB subsurface radius",
+    "sss_anisotropy": "Direction of subsurface scattering: negative is backward, positive is forward",
     "specular": "Reflection strength: 50% = what the IOR gives, 0 = none, 100% = twice that",
     "spec_tint": "Colour of the reflections of non-metals; edge colour of metals",
+    "spec_distribution": "GGX is faster; Multiscatter GGX conserves energy on rough surfaces",
+    "spec_anisotropy": "Elongates specular highlights along a generated tangent direction",
+    "spec_rotation": "Rotate the generated anisotropy direction through one full turn",
     "glass": "Transmission: 100% = clear glass coloured by the base colour",
-    "glass_density": "How deep the base colour gets through the shape",
     "thin_wall": "A thin shell (bubble, window): light goes through unbent",
     "coat": "A clear glossy layer on top of everything (car paint, lacquer)",
     "coat_tint": "Colour of the coat: tints everything beneath it",
@@ -1364,6 +1373,8 @@ class ZPickerDocker(DockWidget):
                 self._add_color(layout, row[1], row[2])
             elif row[0] == "tonemap":
                 self._add_tonemap(layout)
+            elif row[0] == "distribution":
+                self._add_distribution(layout)
             elif row[0] == "hdri":
                 self._add_hdri(layout)
             else:
@@ -1425,6 +1436,23 @@ class ZPickerDocker(DockWidget):
         )
         row.addWidget(label, 1)
         row.addWidget(self.tone_box)
+        layout.addLayout(row)
+
+    def _add_distribution(self, layout):
+        row = QHBoxLayout()
+        label = QLabel("DISTRIBUTION")
+        label.setObjectName("head")
+        self.distribution_box = QComboBox()
+        self.distribution_box.addItem("GGX", scene.SPEC_DISTRIBUTIONS[0])
+        self.distribution_box.addItem("Multiscatter GGX", scene.SPEC_DISTRIBUTIONS[1])
+        self.distribution_box.setToolTip(TIPS["spec_distribution"])
+        self.distribution_box.currentIndexChanged.connect(
+            lambda i: self._set_param(
+                "spec_distribution", self.distribution_box.itemData(i)
+            )
+        )
+        row.addWidget(label, 1)
+        row.addWidget(self.distribution_box)
         layout.addLayout(row)
 
     def _add_hdri(self, layout):
@@ -1625,9 +1653,16 @@ class ZPickerDocker(DockWidget):
             s = json.loads(saved or "{}")
         except ValueError:
             s = {}
+        saved_params = dict(s.get("params", {}))
+        old_radius = saved_params.get("sss_radius")
+        if isinstance(old_radius, (int, float)):
+            saved_params.pop("sss_radius", None)
+            saved_params["sss_scale"] = old_radius
         self.params.update(
-            {k: v for k, v in s.get("params", {}).items() if k in scene.DEFAULTS}
+            {k: v for k, v in saved_params.items() if k in scene.DEFAULTS}
         )
+        if self.params["spec_distribution"] not in scene.SPEC_DISTRIBUTIONS:
+            self.params["spec_distribution"] = scene.DEFAULTS["spec_distribution"]
         # a shape saved before it was removed
         if self.params["shape"] not in scene.SHAPES:
             self.params["shape"] = scene.DEFAULTS["shape"]
@@ -1683,6 +1718,8 @@ class ZPickerDocker(DockWidget):
         self.base_btn.setStyleSheet("background:%s; border:1px solid #111;" % self.base)
         tone = self.tone_box.findData(self.params["tonemap"])
         self.tone_box.setCurrentIndex(max(tone, 0))
+        distribution = self.distribution_box.findData(self.params["spec_distribution"])
+        self.distribution_box.setCurrentIndex(max(distribution, 0))
         self.btn_channels.setChecked(self.ui["channels"])
         name = os.path.basename(self.params["hdri"])
         self.hdri_label.setText(name or "sky colours")

@@ -335,8 +335,8 @@ class GpuScene:
         )
         # vis[0]: shape, turn, size
         geometry = (self.vis[0], p["faceted"], p["ground_on"])
-        # wrap: which lights get shadow rays
-        keys = (geometry + (p["ao"] > 0,), geometry + (p["wrap"], p["sss"] > 0, lights))
+        # Only active subsurface needs back-facing light rays; diffuse and specular use the front.
+        keys = (geometry + (p["ao"] > 0,), geometry + (p["sss"] > 0, lights))
         gl = self.gl
         fbo, old, done = (None, None, None) if self.rays is None else self.rays
         if fbo is None or (fbo.width(), fbo.height()) != (w * aa, h * aa):
@@ -719,6 +719,7 @@ class GpuScene:
             ("groundLight", ground_light),
             ("albedoObj", lin(albedo_hex)),
             ("specTint", lin(p["spec_tint"])),
+            ("sssRadius", lin(p["sss_radius"])),
             ("coatTint", lin(p["coat_tint"])),
             ("sheenTint", lin(p["sheen_tint"])),
             ("emitCol", emit),
@@ -737,15 +738,16 @@ class GpuScene:
             ("fogStart", S.fog_start()),
             ("metal", p["metallic"]),
             ("rough", p["roughness"]),
+            ("diffRough", p["diffuse_rough"]),
             ("ior", p["ior"]),
             ("alphav", p["alpha"]),
-            ("diffRough", p["diffuse_rough"]),
-            ("wrapv", p["wrap"]),
             ("sssv", p["sss"]),
-            ("sssRadius", p["sss_radius"]),
+            ("sssScale", p["sss_scale"]),
+            ("sssAniso", p["sss_anisotropy"]),
             ("specv", p["specular"]),
+            ("specAniso", p["spec_anisotropy"]),
+            ("specRotation", p["spec_rotation"]),
             ("glass", p["glass"]),
-            ("glassDensity", p["glass_density"]),
             ("coatv", p["coat"]),
             ("coatRough", p["coat_rough"]),
             ("coatIor", p["coat_ior"]),
@@ -763,6 +765,7 @@ class GpuScene:
             ("groundRough", p["ground_rough"]),
         ):
             pr.setUniformValue(name, float(val))  # bool/int params coerce to 0.0/1.0
+        pr.setUniformValue("specMulti", 1 if p["spec_distribution"] == "multi" else 0)
         self._tone_uniforms(pr, p)
         pr.setUniformValue("aaGrid", 2 if p["aa"] else 1)
         pr.setUniformValue("groundOn", 1 if p["ground_on"] else 0)
