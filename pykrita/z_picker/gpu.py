@@ -111,7 +111,7 @@ def _traced(p):
     shapes = (
         p["metallic"] > 0
         or p["glass"] > 0
-        or (p["roughness"] < TRACE_ROUGHNESS and p["specular"] > 0)
+        or (p["env_reflections"] and p["roughness"] < TRACE_ROUGHNESS and p["specular"] > 0)
     )
     return shapes, bool(p["ground_on"] and p["ground_reflect"] > 0)
 
@@ -745,6 +745,7 @@ class GpuScene:
             ("sssScale", p["sss_scale"]),
             ("sssAniso", p["sss_anisotropy"]),
             ("specv", p["specular"]),
+            ("envReflections", p["env_reflections"]),
             ("specAniso", p["spec_anisotropy"]),
             ("specRotation", p["spec_rotation"]),
             ("glass", p["glass"]),

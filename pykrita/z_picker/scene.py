@@ -99,6 +99,7 @@ DEFAULTS = {
     "sss_scale": 0.15,  # scale in scene units; the shapes are 2 units tall
     "sss_anisotropy": 0.0,  # Henyey-Greenstein directionality; positive = forward scattering
     "specular": 0.5,  # specular IOR level: 0.5 = the IOR's reflectance, 0 none, 1 twice it
+    "env_reflections": True,  # show the world in material reflections; direct light highlights remain
     "spec_tint": "#ffffff",  # colour of the dielectric specular reflection
     "spec_distribution": "multi",  # GGX or energy-conserving Multiscatter GGX
     "spec_anisotropy": 0.0,

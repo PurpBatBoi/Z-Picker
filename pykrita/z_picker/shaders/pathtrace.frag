@@ -189,22 +189,25 @@ vec3 tracePath(vec2 frag) {
             vec3 sheenDirect = vec3(0.0);
             if (obj) {
                 lit += (alb * 0.5 + 0.5) * lopt[i].z * pow(1.0 - ndv, 2.5) * nl;
-                vec3 h = normalize(Ld + v);
-                float ndh = clamp(dot(n, h), 0.0, 1.0), vdh = dot(v, h);
-                lit += baseSpecular(n, Ld, v, h, nl, ndv, ndh, vdh) * lopt[i].y;
+                vec3 hv = Ld + v;
+                if (nl > 0.0 && dot(hv, hv) > 1e-8) {
+                    vec3 h = normalize(hv);
+                    float ndh = clamp(dot(n, h), 0.0, 1.0), vdh = dot(v, h);
+                    lit += baseSpecular(n, Ld, v, h, nl, ndv, ndh, vdh) * lopt[i].y;
 #if SHEEN
-                sheenDirect += sheenTint * (sheenv * sheenLobe(nl, ndv, ndh));
+                    sheenDirect += sheenTint * (sheenv * sheenLobe(nl, ndv, ndh));
 #endif
-                lit *= under;
 #if COAT
-                float coatF = coatv * schlick1(f0Of(coatIor), vdh);
-                float coatSpec = coatF * ggx(nl, ndv, ndh, coatRough);
-                if (specMulti == 1)
-                    coatSpec += ggxMultipleDirect(
-                        nl, ndv, coatRough,
-                        vec3(coatv * (f0Of(coatIor) + (1.0 - f0Of(coatIor)) / 21.0))).x;
-                lit += coatSpec * lopt[i].y;
+                    float coatF = coatv * schlick1(f0Of(coatIor), vdh);
+                    float coatSpec = coatF * ggx(nl, ndv, ndh, coatRough);
+                    if (specMulti == 1)
+                        coatSpec += ggxMultipleDirect(
+                            nl, ndv, coatRough,
+                            vec3(coatv * (f0Of(coatIor) + (1.0 - f0Of(coatIor)) / 21.0))).x;
+                    lit += coatSpec * lopt[i].y;
 #endif
+                }
+                lit *= under;
             }
             lit *= 1.0 - sheenShare;
             direct += lcol[i] * (lit + sheenDirect) * vis;

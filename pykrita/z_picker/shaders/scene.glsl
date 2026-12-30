@@ -32,6 +32,7 @@ uniform int thinWall;              // 1 = transmission through a thin shell: no 
 uniform float sssv, sssScale, sssAniso;
 uniform vec3 sssRadius;            // RGB scattering distance, scaled by sssScale
 uniform float specv;               // specular IOR level: 0.5 = the IOR's own reflectance
+uniform float envReflections;      // environment reflection toggle; direct light specular is separate
 uniform vec3 specTint;             // colour of dielectric reflections; edge colour of metals
 uniform int specMulti;             // 1 = Multiscatter GGX, 0 = single-scattering GGX
 uniform float specAniso, specRotation;
@@ -491,6 +492,7 @@ vec3 baseFresnelAverage() {
     return mix(dielectric, metalAverage, metal);
 }
 vec3 baseEnvShare(float ndv, float rgh) {
+    if (envReflections < 0.5) return vec3(0.0);
     vec3 share = envShare(baseFresnel(1.0), baseFresnel(ndv), ndv, rgh);
     if (specMulti == 1) share += ggxMultipleEnvironment(ndv, rgh, baseFresnelAverage());
     return clamp(share, 0.0, 1.0);
@@ -540,9 +542,9 @@ float sheenAlbedo(float ndv) {
 #endif
 #if COAT
 // Share of light under the coat that comes back out through it: tinted, minus what the coat reflects.
-float coatSingle(float ndv) { return coatv * schlick1(f0Of(coatIor), ndv); }
+float coatSingle(float ndv) { return envReflections > 0.5 ? coatv * schlick1(f0Of(coatIor), ndv) : 0.0; }
 float coatMulti(float ndv) {
-    return specMulti == 1
+    return envReflections > 0.5 && specMulti == 1
         ? ggxMultipleEnvironment(ndv, coatRough,
                                  vec3(coatv * (f0Of(coatIor)
                                                + (1.0 - f0Of(coatIor)) / 21.0))).x : 0.0;
@@ -618,27 +620,30 @@ Lit lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, float ao, vec3 am
             float rim = pow(1.0 - ndv, 2.5) * nl;
             rim = mix(rim, cel(rim, pow(1.0 - toonRim, 2.5), hw) * 0.6, toon);
             o.extra += (alb * 0.5 + 0.5) * lcol[i] * lopt[i].z * rim * ao;
-            vec3 h = normalize(Ld + v);
-            float ndh = clamp(dot(n, h), 0.0, 1.0), vdh = dot(v, h);
-            vec3 sp = baseSpecular(n, Ld, v, h, nl, ndv, ndh, vdh) * sh;
+            vec3 hv = Ld + v;
+            if (nl > 0.0 && dot(hv, hv) > 1e-8) {
+                vec3 h = normalize(hv);
+                float ndh = clamp(dot(n, h), 0.0, 1.0), vdh = dot(v, h);
+                vec3 sp = baseSpecular(n, Ld, v, h, nl, ndv, ndh, vdh) * sh;
 #if TOON
-            float lobe = pow(ndh, shin) * (ndl > 0.0 ? 1.0 : 0.0);
-            vec3 toonSpec = mix(specTint * 1.26 * specv, alb, metal);
-            sp = mix(sp, toonSpec * cel(lobe * cel(sh, 0.5, 0.02), 0.5, hw), toon);
+                float lobe = pow(ndh, shin);
+                vec3 toonSpec = mix(specTint * 1.26 * specv, alb, metal);
+                sp = mix(sp, toonSpec * cel(lobe * cel(sh, 0.5, 0.02), 0.5, hw), toon);
 #endif
-            o.extra += lcol[i] * sp * lopt[i].y;
+                o.extra += lcol[i] * sp * lopt[i].y;
 #if SHEEN
-            o.sheen += lcol[i] * sheenTint * (sheenv * sheenLobe(nl, ndv, ndh) * sh);
+                o.sheen += lcol[i] * sheenTint * (sheenv * sheenLobe(nl, ndv, ndh) * sh);
 #endif
 #if COAT
-            float coatF = coatv * schlick1(f0Of(coatIor), vdh);
-            float coatSpec = coatF * ggx(nl, ndv, ndh, coatRough);
-            if (specMulti == 1)
-                coatSpec += ggxMultipleDirect(
-                    nl, ndv, coatRough,
-                    vec3(coatv * (f0Of(coatIor) + (1.0 - f0Of(coatIor)) / 21.0))).x;
-            o.coat += lcol[i] * (coatSpec * sh * lopt[i].y);
+                float coatF = coatv * schlick1(f0Of(coatIor), vdh);
+                float coatSpec = coatF * ggx(nl, ndv, ndh, coatRough);
+                if (specMulti == 1)
+                    coatSpec += ggxMultipleDirect(
+                        nl, ndv, coatRough,
+                        vec3(coatv * (f0Of(coatIor) + (1.0 - f0Of(coatIor)) / 21.0))).x;
+                o.coat += lcol[i] * (coatSpec * sh * lopt[i].y);
 #endif
+            }
         }
     }
 #if TOON
@@ -688,8 +693,9 @@ Layers layers(vec3 n, vec3 v, bool obj, bool traceBase) {
     if (obj) {
         float f0 = f0Of(coatIor);
         l.under *= coatThrough(ndv);
-        float coatShare = coatv * envShare(vec3(f0), vec3(schlick1(f0, ndv)), ndv, coatRough).x;
-        if (specMulti == 1)
+        float coatShare = envReflections > 0.5
+            ? coatv * envShare(vec3(f0), vec3(schlick1(f0, ndv)), ndv, coatRough).x : 0.0;
+        if (envReflections > 0.5 && specMulti == 1)
             coatShare += ggxMultipleEnvironment(
                 ndv, coatRough, vec3(coatv * (f0 + (1.0 - f0) / 21.0))).x;
         l.coat = a * clamp(coatShare, 0.0, 1.0);

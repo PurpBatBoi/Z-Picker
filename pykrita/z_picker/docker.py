@@ -112,6 +112,7 @@ MATERIAL_SECTIONS = (
         (
             ("distribution",),
             ("specular", "IOR LEVEL", "pct"),
+            ("switch", "env_reflections", "WORLD REFLECTIONS"),
             ("color", "spec_tint", "TINT"),
             ("spec_anisotropy", "ANISOTROPY", "pct"),
             ("spec_rotation", "ANISO ROTATION", "pct"),
@@ -224,6 +225,7 @@ TIPS = {
     "sss_scale": "Scale applied to the RGB subsurface radius",
     "sss_anisotropy": "Direction of subsurface scattering: negative is backward, positive is forward",
     "specular": "Reflection strength: 50% = what the IOR gives, 0 = none, 100% = twice that",
+    "env_reflections": "Show the sky and scene in material reflections. Direct light highlights stay on when off.",
     "spec_tint": "Colour of the reflections of non-metals; edge colour of metals",
     "spec_distribution": "GGX is faster; Multiscatter GGX conserves energy on rough surfaces",
     "spec_anisotropy": "Elongates specular highlights along a generated tangent direction",
@@ -318,7 +320,10 @@ def time_params(times, t):
         if key not in scene.DEFAULTS:
             continue
         vb = b.get(key, va)
-        out[key] = hex_lerp(va, vb, f) if isinstance(va, str) else va + (vb - va) * f
+        if isinstance(va, bool):
+            out[key] = va if f < 0.5 else vb
+        else:
+            out[key] = hex_lerp(va, vb, f) if isinstance(va, str) else va + (vb - va) * f
     return out
 
 
