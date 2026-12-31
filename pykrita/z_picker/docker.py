@@ -23,6 +23,7 @@ try:
         QComboBox,
         QDoubleSpinBox,
         QFrame,
+        QGridLayout,
         QHBoxLayout,
         QLabel,
         QLineEdit,
@@ -31,6 +32,7 @@ try:
         QSizePolicy,
         QSlider,
         QStackedWidget,
+        QTabWidget,
         QVBoxLayout,
         QWidget,
     )
@@ -53,6 +55,7 @@ except ImportError:  # Krita 6
         QComboBox,
         QDoubleSpinBox,
         QFrame,
+        QGridLayout,
         QHBoxLayout,
         QLabel,
         QLineEdit,
@@ -61,6 +64,7 @@ except ImportError:  # Krita 6
         QSizePolicy,
         QSlider,
         QStackedWidget,
+        QTabWidget,
         QVBoxLayout,
         QWidget,
     )
@@ -76,6 +80,86 @@ ASPECT = 520 / 410  # preview width / height
 GI_SPP, GI_SETTLE_MS = 2, 200  # global illumination: samples per frame, idle delay (ms)
 ACCENT = "#35a7ff"
 BASE_DEFAULT = "#8b6fd0"
+MATERIAL_PRESETS = {
+    "Matte paint": {
+        "metallic": 0.0,
+        "roughness": 0.72,
+        "specular": 0.5,
+        "coat": 0.0,
+        "sheen": 0.0,
+    },
+    "Glossy plastic": {
+        "metallic": 0.0,
+        "roughness": 0.16,
+        "specular": 0.5,
+        "coat": 0.18,
+        "coat_rough": 0.08,
+        "sheen": 0.0,
+    },
+    "Skin": {
+        "metallic": 0.0,
+        "roughness": 0.48,
+        "specular": 0.42,
+        "coat": 0.0,
+        "sheen": 0.08,
+        "sss": 0.32,
+    },
+    "Metal": {
+        "metallic": 1.0,
+        "roughness": 0.28,
+        "specular": 0.5,
+        "coat": 0.0,
+        "sheen": 0.0,
+    },
+    "Glass": {
+        "metallic": 0.0,
+        "roughness": 0.04,
+        "specular": 0.5,
+        "glass": 1.0,
+        "alpha": 1.0,
+        "thin_wall": False,
+        "coat": 0.0,
+    },
+    "Velvet": {
+        "metallic": 0.0,
+        "roughness": 0.82,
+        "specular": 0.35,
+        "glass": 0.0,
+        "coat": 0.0,
+        "sheen": 0.65,
+        "sheen_rough": 0.72,
+    },
+}
+MATERIAL_KEYS = (
+    "metallic",
+    "roughness",
+    "diffuse_rough",
+    "ior",
+    "alpha",
+    "thin_wall",
+    "sss",
+    "sss_radius",
+    "sss_scale",
+    "sss_anisotropy",
+    "specular",
+    "env_reflections",
+    "spec_tint",
+    "spec_distribution",
+    "spec_anisotropy",
+    "spec_rotation",
+    "glass",
+    "coat",
+    "coat_rough",
+    "coat_ior",
+    "coat_tint",
+    "sheen",
+    "sheen_rough",
+    "sheen_tint",
+    "emission",
+    "emission_color",
+    "film",
+    "film_ior",
+)
 
 # (key in params or "base", header label, footer mode label)
 SLOTS = (
@@ -1183,6 +1267,7 @@ class ZPickerDocker(DockWidget):
         lay.setSpacing(0)
         self.times = load_times()
         self.params = dict(scene.DEFAULTS)
+        self.saved_setups, self.saved_rigs = {}, {}
         self.base = BASE_DEFAULT
         self.active, self.time_t, self.mode_name = 0, 0.2, "HSB"
         self.ui = {
@@ -1215,6 +1300,8 @@ class ZPickerDocker(DockWidget):
         )
         self.btn_lights = tool_button("bulb", "Lights")
         self.btn_shape = tool_button("globe", "Select shape")
+        self.btn_presets = QPushButton("PRESETS")
+        self.btn_presets.setCheckable(True)
         for b in (
             self.btn_mat,
             self.btn_render,
@@ -1224,7 +1311,7 @@ class ZPickerDocker(DockWidget):
         ):
             bl.addWidget(b)
         bl.addStretch(1)
-        for b in (self.btn_lights, self.btn_shape):
+        for b in (self.btn_lights, self.btn_shape, self.btn_presets):
             bl.addWidget(b)
         lay.addWidget(bar)
 
@@ -1239,12 +1326,14 @@ class ZPickerDocker(DockWidget):
         self._build_render_popup()
         self._build_lights_popup()
         self._build_shape_popup()
+        self._build_presets_popup()
         self._build_time_bar()
         self.popups = {
             self.btn_mat: self.mat_popup,
             self.btn_render: self.render_popup,
             self.btn_lights: self.lights_popup,
             self.btn_shape: self.shape_popup,
+            self.btn_presets: self.presets_popup,
         }
         for btn in self.popups:
             btn.clicked.connect(lambda _=False, b=btn: self._toggle_popup(b))
@@ -1345,9 +1434,123 @@ class ZPickerDocker(DockWidget):
         row.addWidget(label, 1)
         row.addWidget(self.base_btn)
         pl.addLayout(row)
+        harmony_head = QLabel("COLOR HARMONY · CLICK TO PICK")
+        harmony_head.setObjectName("head")
+        pl.addWidget(harmony_head)
+        harmony = QHBoxLayout()
+        harmony.setSpacing(6)
+        self.harmony_btns = []
+        harmonies = (
+            ("Analogous −30°", -1 / 12),
+            ("Triadic −120°", -1 / 3),
+            ("Complementary", 0.5),
+            ("Triadic +120°", 1 / 3),
+            ("Analogous +30°", 1 / 12),
+        )
+        for name, offset in harmonies:
+            button = QPushButton()
+            button.setFixedSize(30, 26)
+            button.setObjectName("flat")
+            button.setToolTip(name)
+            button.setAccessibleName(name)
+            button.clicked.connect(
+                lambda _=False, offset=offset: self._pick_harmony(offset)
+            )
+            self.harmony_btns.append((button, offset))
+            harmony.addWidget(button)
+        harmony.addStretch(1)
+        pl.addLayout(harmony)
+        material_head = QLabel("QUICK MATERIAL · CLICK TO APPLY")
+        material_head.setObjectName("head")
+        pl.addWidget(material_head)
+        materials = QGridLayout()
+        materials.setContentsMargins(0, 0, 0, 2)
+        materials.setHorizontalSpacing(5)
+        materials.setVerticalSpacing(5)
+        self.material_preset_buttons = {}
+        for index, name in enumerate(MATERIAL_PRESETS):
+            button = QPushButton(name.upper())
+            button.setObjectName("flat")
+            button.setToolTip("Apply the %s material settings" % name.lower())
+            button.clicked.connect(
+                lambda _=False, name=name: self._apply_material_preset(name)
+            )
+            self.material_preset_buttons[name] = button
+            materials.addWidget(button, index // 3, index % 3)
+        pl.addLayout(materials)
         self._add_rows(pl, MATERIAL_TOP)
         self._add_sections(pl, MATERIAL_SECTIONS)
         self._register_overlay(self.mat_popup, "left")
+
+    def _build_presets_popup(self):
+        self.presets_popup, pl = popup("PRESETS", self.view)
+        tabs = QTabWidget()
+
+        setup_page = QWidget()
+        setup_layout = QVBoxLayout(setup_page)
+        setup_layout.setContentsMargins(4, 8, 4, 4)
+        setup_layout.setSpacing(6)
+        setup_layout.addWidget(
+            QLabel("Stores the current color, material, world, lights and time.")
+        )
+        setup_name_row = QHBoxLayout()
+        self.setup_name = QLineEdit()
+        self.setup_name.setPlaceholderText("New setup name")
+        save_setup = QPushButton("SAVE CURRENT SETUP")
+        save_setup.clicked.connect(self._save_setup)
+        setup_name_row.addWidget(self.setup_name, 1)
+        setup_name_row.addWidget(save_setup)
+        setup_layout.addLayout(setup_name_row)
+        setup_row = QHBoxLayout()
+        self.setup_box = QComboBox()
+        load_setup = QPushButton("LOAD")
+        delete_setup = QPushButton("DELETE")
+        load_setup.clicked.connect(self._load_setup)
+        delete_setup.clicked.connect(self._delete_setup)
+        setup_row.addWidget(self.setup_box, 1)
+        setup_row.addWidget(load_setup)
+        setup_row.addWidget(delete_setup)
+        setup_layout.addLayout(setup_row)
+        tabs.addTab(setup_page, "SETUPS")
+
+        rig_page = QWidget()
+        rig_layout = QVBoxLayout(rig_page)
+        rig_layout.setContentsMargins(4, 8, 4, 4)
+        rig_layout.setSpacing(6)
+        rig_layout.addWidget(
+            QLabel("Stores light positions, colors, powers and options only.")
+        )
+        rig_name_row = QHBoxLayout()
+        self.rig_name = QLineEdit()
+        self.rig_name.setPlaceholderText("New light rig name")
+        save_rig = QPushButton("SAVE CURRENT RIG")
+        save_rig.clicked.connect(self._save_rig)
+        rig_name_row.addWidget(self.rig_name, 1)
+        rig_name_row.addWidget(save_rig)
+        rig_layout.addLayout(rig_name_row)
+        rig_row = QHBoxLayout()
+        self.rig_box = QComboBox()
+        load_rig = QPushButton("LOAD")
+        delete_rig = QPushButton("DELETE")
+        load_rig.clicked.connect(self._load_rig)
+        delete_rig.clicked.connect(self._delete_rig)
+        rig_row.addWidget(self.rig_box, 1)
+        rig_row.addWidget(load_rig)
+        rig_row.addWidget(delete_rig)
+        rig_layout.addLayout(rig_row)
+        tabs.addTab(rig_page, "LIGHT RIGS")
+        pl.addWidget(tabs)
+
+        files = QHBoxLayout()
+        export = QPushButton("EXPORT…")
+        load = QPushButton("IMPORT…")
+        export.clicked.connect(self._export_presets)
+        load.clicked.connect(self._import_presets)
+        files.addWidget(export)
+        files.addWidget(load)
+        pl.addLayout(files)
+        self._refresh_preset_lists()
+        self._register_overlay(self.presets_popup, "right")
 
     def _build_render_popup(self):
         self.render_popup, pl = popup("RENDER & WORLD", self.view, self._reset_render)
@@ -1664,6 +1867,10 @@ class ZPickerDocker(DockWidget):
         self.params.update(
             {k: v for k, v in saved_params.items() if k in scene.DEFAULTS}
         )
+        setups = s.get("setups", {})
+        rigs = s.get("light_rigs", {})
+        self.saved_setups = setups if isinstance(setups, dict) else {}
+        self.saved_rigs = rigs if isinstance(rigs, dict) else {}
         if self.params["spec_distribution"] not in scene.SPEC_DISTRIBUTIONS:
             self.params["spec_distribution"] = scene.DEFAULTS["spec_distribution"]
         # a shape saved before it was removed
@@ -1687,6 +1894,8 @@ class ZPickerDocker(DockWidget):
                     "time": self.time_t,
                     "mode": self.mode.currentText(),
                     "ui": self.ui,
+                    "setups": self.saved_setups,
+                    "light_rigs": self.saved_rigs,
                 }
             ),
         )
@@ -1719,6 +1928,12 @@ class ZPickerDocker(DockWidget):
                 color = self.params[key] or self.base
                 btn.setStyleSheet("background:%s; border:1px solid #111;" % color)
         self.base_btn.setStyleSheet("background:%s; border:1px solid #111;" % self.base)
+        harmony_color = self._slot_color()
+        hh, hs, hv, _ = harmony_color.getHsvF()
+        hh = max(hh, 0.0)
+        for button, offset in self.harmony_btns:
+            color = QColor.fromHsvF((hh + offset) % 1.0, hs, hv)
+            button.setStyleSheet("background:%s; border:1px solid #111;" % color.name())
         tone = self.tone_box.findData(self.params["tonemap"])
         self.tone_box.setCurrentIndex(max(tone, 0))
         distribution = self.distribution_box.findData(self.params["spec_distribution"])
@@ -1803,6 +2018,141 @@ class ZPickerDocker(DockWidget):
 
     def _on_mode(self, name):
         self._rebuild_channels()
+        self._save_state()
+
+    def _pick_harmony(self, offset):
+        color = self._slot_color()
+        hue, sat, val, _ = color.getHsvF()
+        color = QColor.fromHsvF((max(hue, 0.0) + offset) % 1.0, sat, val)
+        self._set_slot_color(color)
+        self._set_krita_fg(color)
+
+    def _apply_material_preset(self, name):
+        for key in MATERIAL_KEYS:
+            self.params[key] = scene.DEFAULTS[key]
+        self.params.update(MATERIAL_PRESETS[name])
+        self._sync_ui()
+        self._schedule()
+
+    def _refresh_preset_lists(self):
+        if not hasattr(self, "setup_box"):
+            return
+        for box, values in (
+            (self.setup_box, self.saved_setups),
+            (self.rig_box, self.saved_rigs),
+        ):
+            current = box.currentText()
+            box.clear()
+            box.addItems(sorted(values))
+            if current:
+                index = box.findText(current)
+                if index >= 0:
+                    box.setCurrentIndex(index)
+
+    def _preset_name(self):
+        return self.setup_name.text().strip()
+
+    def _save_setup(self):
+        name = self._preset_name()
+        if not name:
+            return
+        self.saved_setups[name] = {
+            "params": dict(self.params),
+            "base": self.base,
+            "time": self.time_t,
+        }
+        self._refresh_preset_lists()
+        self.setup_box.setCurrentText(name)
+        self._save_state()
+
+    def _load_setup(self):
+        setup = self.saved_setups.get(self.setup_box.currentText())
+        if not isinstance(setup, dict):
+            return
+        values = setup.get("params", {})
+        if not isinstance(values, dict):
+            return
+        self.params = dict(scene.DEFAULTS)
+        self.params.update({k: v for k, v in values.items() if k in scene.DEFAULTS})
+        if self.params["shape"] not in scene.SHAPES:
+            self.params["shape"] = scene.DEFAULTS["shape"]
+        if self.params["spec_distribution"] not in scene.SPEC_DISTRIBUTIONS:
+            self.params["spec_distribution"] = scene.DEFAULTS["spec_distribution"]
+        self.base = setup.get("base", self.base)
+        self.time_t = min(max(float(setup.get("time", self.time_t)), 0.0), 1.0)
+        self._sync_ui()
+        self._schedule()
+
+    def _delete_setup(self):
+        self.saved_setups.pop(self.setup_box.currentText(), None)
+        self._refresh_preset_lists()
+        self._save_state()
+
+    def _save_rig(self):
+        name = self.rig_name.text().strip()
+        if not name:
+            return
+        self.saved_rigs[name] = {
+            k: v
+            for k, v in self.params.items()
+            if k.startswith("l") and k[1:2].isdigit()
+        }
+        self._refresh_preset_lists()
+        self.rig_box.setCurrentText(name)
+        self._save_state()
+
+    def _load_rig(self):
+        rig = self.saved_rigs.get(self.rig_box.currentText(), {})
+        self.params.update(
+            {
+                k: v
+                for k, v in rig.items()
+                if k in scene.DEFAULTS and k.startswith("l") and k[1:2].isdigit()
+            }
+        )
+        self._sync_ui()
+        self._schedule()
+
+    def _delete_rig(self):
+        self.saved_rigs.pop(self.rig_box.currentText(), None)
+        self._refresh_preset_lists()
+        self._save_state()
+
+    def _export_presets(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Export Z-Picker presets", "zpicker-presets.json", "JSON (*.json)"
+        )
+        if path:
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"setups": self.saved_setups, "light_rigs": self.saved_rigs},
+                    fh,
+                    indent=2,
+                )
+
+    def _import_presets(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Z-Picker presets", "", "JSON (*.json)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        setups, rigs = data.get("setups", {}), data.get("light_rigs", {})
+        if isinstance(setups, dict):
+            self.saved_setups.update(
+                {str(k): v for k, v in setups.items() if isinstance(v, dict)}
+            )
+        if isinstance(rigs, dict):
+            self.saved_rigs.update(
+                {str(k): v for k, v in rigs.items() if isinstance(v, dict)}
+            )
+        self._refresh_preset_lists()
         self._save_state()
 
     def _rebuild_channels(self):
