@@ -16,7 +16,7 @@ lit colour.
   bands, highlight and rim, and an albedo view. The shaders compile only the features a material
   uses.
 - Lighting: four lights with colour, power, direction, softness and size; sky and ground colours;
-  ambient occlusion; fog; HDRI environment images (Radiance `.hdr`).
+  ambient occlusion; HDRI environment images (Radiance `.hdr`).
 - Render & world panel: exposure, three tone mappings (soft, AgX, ACES), anti-aliasing, the ground
   plane and the environment. Optional global illumination: progressive path tracing with denoising
   and depth of field.

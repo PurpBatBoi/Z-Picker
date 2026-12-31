@@ -21,7 +21,7 @@ uniform vec3 ldir[4], lcol[4];        // per light: direction towards the light,
 uniform vec3 lopt[4];                 // per light: shadow sharpness (0 = none), specular, rim
 uniform vec3 skyTop, skyHor, gnd, groundLight, albedoObj;
 uniform vec3 skyTopOklab, skyHorOklab;  // the sky colours as OKLab cube roots (oklabRootsToLinear)
-uniform float ambient, fog, flatView, aoStrength;
+uniform float ambient, flatView, aoStrength;
 // The shapes' material, after Blender's Principled BSDF; albedoObj is its base colour. The
 // features a material doesn't use are compiled out: gpu.py defines COAT, SHEEN, FILM, SSS, TOON
 // and WALK (transmission or alpha) as 1 only when they are on.
@@ -56,7 +56,6 @@ uniform int groundOn;    // 1 = the ground plane is there
 // The fast renderer traces reflection rays for the shapes' base layer / for the ground (TRACED
 // variant only); otherwise they reflect the sky alone.
 uniform int traceObj, traceGround;
-uniform float fogStart;  // camera distance where depth fog begins
 uniform vec2 origin;     // window position of the preview's lower-left corner
 uniform int aaGrid;     // supersamples per axis: 1 = no anti-aliasing
 
@@ -450,7 +449,7 @@ vec3 surfaceFresnel(float c, bool obj) {
 // Share of the environment a layer reflects toward the viewer: Fresnel (f0 at normal incidence, fv
 // at the view angle), its rise toward the silhouette damped by roughness (rough surfaces have no
 // bright mirror edge), times microfacet masking (Schlick-GGX, k = roughness / 2), which keeps a rough
-// silhouette from turning into a thin mirror ring of compressed horizon/fog.
+// silhouette from turning into a thin mirror ring of compressed horizon haze.
 vec3 envShare(vec3 f0, vec3 fv, float ndv, float rgh) {
     float k = rgh * 0.5;
     return clamp(mix(f0, fv, (1.0 - rgh) * (1.0 - rgh)) * (ndv / (ndv * (1.0 - k) + k)), 0.0, 1.0);
@@ -657,11 +656,8 @@ Lit lightSurface(vec3 pos, vec3 n, vec3 v, vec3 alb, bool obj, float ao, vec3 am
     return o;
 }
 
-// Horizon haze on the ground plus depth fog that starts just behind the main subject.
-float fogFade(float t, bool obj) {
-    float fade = obj ? 0.0 : 1.0 - exp(-t * 0.035);
-    return max(fade, 1.0 - exp(-max(t - fogStart, 0.0) * fog * 0.3));
-}
+// Fade the distant ground into the horizon sky; object shading has no depth fog.
+float groundHaze(float t, bool obj) { return obj ? 0.0 : 1.0 - exp(-t * 0.035); }
 
 // Glossy reflection rays: one for mirrors, else a spiral over a cone around the mirror direction
 // that widens with roughness (toon: always one, crisp, no grain at band edges).
@@ -725,7 +721,7 @@ vec3 shadePixel(vec2 frag) {
     vec3 col = vec3(0.0);
     // the camera ray's surface, kept for its secondary rays
     vec3 pos0 = camPos, n0 = vec3(0.0, 1.0, 0.0);
-    float t0 = 0.0, keep = 1.0;  // keep: what depth fog leaves of the secondary rays' light
+    float t0 = 0.0, keep = 1.0;  // keep: what distant ground haze leaves of secondary rays' light
     bool obj0 = false, traceBase = false;
     int nBase = 0, nCoat = 0, nTrans = 0, rays = 0;
     for (int j = -1; j < rays; j++) {  // j = -1: the camera ray
@@ -846,7 +842,7 @@ vec3 shadePixel(vec2 frag) {
                 c += l.coat * sky + (1.0 - a) * behind;
                 c += l.under * (1.0 - l.refl) * glass * (1.0 - metal) * behind * (thinWall == 1 ? thinTint() : glassTint(2.0));
             }
-            float fade = fogFade(tt + h.t, obj);
+            float fade = groundHaze(tt + h.t, obj);
             c = mix(c, skyHor, fade);
 #if TRACED
             if (j < 0) {  // the secondary rays this surface needs

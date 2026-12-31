@@ -126,7 +126,7 @@ vec3 tracePath(vec2 frag) {
         bool obj = h.kind == 1;
         vec3 n = h.n, alb = obj ? albedoObj : gnd;
         vec3 pos = o + d * h.t;
-        if (b == 0) fade0 = fogFade(h.t, obj);
+        if (b == 0) fade0 = groundHaze(h.t, obj);
         if (dot(n, d) > 0.0) n = -n;  // the far side of a see-through shape, seen from inside
         if (obj && alphav < 1.0 && rnd() >= alphav) {  // the transparent share: straight on
             o = pos + d * SURFACE_BIAS;
@@ -315,7 +315,7 @@ vec3 tracePath(vec2 frag) {
             thr /= keep;
         }
     }
-    return mix(min(rad, vec3(fireClamp)), skyHor, fade0);  // clamp rare fireflies, then depth fog
+    return mix(min(rad, vec3(fireClamp)), skyHor, fade0);  // clamp rare fireflies, then distant ground haze
 }
 
 void main() {

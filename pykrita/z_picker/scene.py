@@ -143,7 +143,6 @@ DEFAULTS = {
     "hdri_rotation": 0.0,  # degrees
     "ambient": 0.40,  # sky/ground fill strength
     "ao": 1.0,  # ambient occlusion strength (0 = off)
-    "fog": 0.0,
     "ground_on": True,  # the ground plane; off: the shapes float in the sky
     "ground_reflect": 0.0,  # ground plane reflectivity
     "ground_rough": 0.3,  # ground plane roughness (blur of its reflection)
@@ -198,7 +197,6 @@ RANGES = {
     "hdri_rotation": (-180, 180),
     "ambient": (0, 1.5),
     "ao": (0, 2),
-    "fog": (0, 1),
     "ground_reflect": (0, 1),
     "ground_rough": (0.05, 1),
     "rotation": (-180, 180),
@@ -255,9 +253,3 @@ def camera():
     fwd = _unit(_sub(CAM_TARGET, CAM_POS))
     right = _unit(_cross((0.0, 1.0, 0.0), fwd))
     return fwd, right, _cross(fwd, right)
-
-
-def fog_start():
-    """Distance from the camera to just behind the main object, where the depth fog begins."""
-    center, scale, _ = OBJECTS[0]
-    return math.dist(CAM_POS, center) + scale

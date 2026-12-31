@@ -732,10 +732,8 @@ class GpuScene:
         for name, val in (
             ("tanHalf", S.TAN_HALF_FOV),
             ("ambient", p["ambient"]),
-            ("fog", p["fog"]),
             ("flatView", p["flat"]),
             ("aoStrength", p["ao"]),
-            ("fogStart", S.fog_start()),
             ("metal", p["metallic"]),
             ("rough", p["roughness"]),
             ("diffRough", p["diffuse_rough"]),

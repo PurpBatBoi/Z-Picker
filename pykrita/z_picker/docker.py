@@ -199,7 +199,6 @@ RENDER_SECTIONS = (
             ("hdri_rotation", "HDRI ROTATION", "deg"),
             ("ambient", "AMBIENT LIGHT", "pct"),
             ("ao", "AMBIENT OCCLUSION", "num"),
-            ("fog", "DEPTH FOG", "pct"),
         ),
     ),
     (
@@ -252,7 +251,6 @@ TIPS = {
     "gi": "Path-traced bounce light and colour bleeding. Refines for ~1-2 s after each change;\n"
     "the albedo view uses the fast renderer instead. With toon shading the bands stay.",
     "ground_on": "Show the ground. Off: the shapes float in the sky, lit by it from below too.",
-    "fog": "Depth fog behind the main shape",
 }
 TONEMAP_LABELS = {"soft": "Soft roll-off", "agx": "AgX", "aces": "ACES"}
 LIGHT_SLIDERS = (  # (field, label, readout format)
