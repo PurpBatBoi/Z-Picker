@@ -18,12 +18,12 @@ try:
     from PyQt5.QtWidgets import QOpenGLWidget
     from PyQt5.QtWidgets import (
         QCheckBox,
+        QBoxLayout,
         QColorDialog,
         QFileDialog,
         QComboBox,
         QDoubleSpinBox,
         QFrame,
-        QGridLayout,
         QHBoxLayout,
         QLabel,
         QLineEdit,
@@ -50,12 +50,12 @@ except ImportError:  # Krita 6
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
     from PyQt6.QtWidgets import (
         QCheckBox,
+        QBoxLayout,
         QColorDialog,
         QFileDialog,
         QComboBox,
         QDoubleSpinBox,
         QFrame,
-        QGridLayout,
         QHBoxLayout,
         QLabel,
         QLineEdit,
@@ -76,7 +76,6 @@ PRESETS_PATH = os.path.join(os.path.dirname(__file__), "presets.json")
 SETTINGS_GROUP, SETTINGS_KEY = "z_picker", "state"
 # Where versions named "Chroma Sphere" kept their state: read once if there is no state yet.
 LEGACY_SETTINGS = ("chroma_sphere", "state2")
-ASPECT = 520 / 410  # preview width / height
 GI_SPP, GI_SETTLE_MS = 2, 200  # global illumination: samples per frame, idle delay (ms)
 ACCENT = "#35a7ff"
 BASE_DEFAULT = "#8b6fd0"
@@ -353,6 +352,7 @@ QWidget { color:#cfcfcf; }
 QLabel#caption { color:#8a8a8a; font-size:10px; letter-spacing:1px; }
 QLabel#mode { color:#6e6e6e; font-size:10px; letter-spacing:1px; }
 QFrame#bar { background:#1d1d1f; border-bottom:1px solid #111; }
+QFrame#controlpanel { background:#202226; border-left:1px solid #111; }
 QFrame#popup { background:rgba(34,36,40,238); border:1px solid #4a4a4a; border-radius:6px; }
 QScrollArea#popupScroll, QScrollArea#popupScroll > QWidget, QWidget#popupBody { background:transparent; }
 QScrollBar:vertical { background:transparent; width:8px; }
@@ -699,9 +699,9 @@ class RenderView(QOpenGLWidget):
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
     def _rect(self):
-        w = min(self.width(), self.height() * ASPECT)
-        h = w / ASPECT
-        return QRectF((self.width() - w) / 2, (self.height() - h) / 2, w, h)
+        # Render into the whole preview. cameraRay() adjusts the horizontal field of view to this
+        # aspect ratio, so the sphere stays round without letterboxing or cropping.
+        return QRectF(0, 0, self.width(), self.height())
 
     def _pt(self, x, y):
         r = self._rect()
@@ -1168,10 +1168,10 @@ class Popup(QFrame):
         self.scroll.viewport().setAutoFillBackground(False)
         lay.addWidget(self.scroll)
         self._head = head
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    def fit(self, max_width, max_height):
-        """Size to the content, at most max_width x max_height: in as few columns as show all of it,
-        and as many as fit if none do (the body scrolls beyond that)."""
+    def fit(self, max_width, max_height, fill_width=False):
+        """Size a single scrollable control column to the available panel space."""
         m = self.layout().contentsMargins()
         chrome = (
             m.top()
@@ -1179,9 +1179,7 @@ class Popup(QFrame):
             + self._head.sizeHint().height()
             + self.layout().spacing()
         )
-        room = max_width - m.left() - m.right() - 6 + self.COLUMN_GAP
-        most = max(1, room // (self.COLUMN_WIDTH + self.COLUMN_GAP))
-        self._flow(most, max_height - chrome - 2)
+        self._flow(1, max_height - chrome - 2)
         content = self.body.sizeHint()
         h = min(chrome + content.height() + 2, max_height)
         scrolling = h < chrome + content.height() + 2
@@ -1190,7 +1188,12 @@ class Popup(QFrame):
         width = max(
             content.width(), n * self.COLUMN_WIDTH + (n - 1) * self.COLUMN_GAP + 6
         )
-        self.setFixedSize(width + m.left() + m.right() + bar, max(h, chrome + 40))
+        if fill_width:
+            self.setMinimumWidth(0)
+            self.setMaximumWidth(max_width)
+            self.setFixedHeight(max(h, chrome + 40))
+        else:
+            self.setFixedSize(width + m.left() + m.right() + bar, max(h, chrome + 40))
 
     def _flow(self, most, height):
         """Spread the controls, in order, over the fewest columns (at most `most`) that fit
@@ -1263,6 +1266,7 @@ class ZPickerDocker(DockWidget):
         root.setStyleSheet(STYLE)
         self.setWidget(root)
         lay = QVBoxLayout(root)
+        self.root_layout = lay
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
         self.times = load_times()
@@ -1315,13 +1319,33 @@ class ZPickerDocker(DockWidget):
             bl.addWidget(b)
         lay.addWidget(bar)
 
-        # ---- view with overlay panels
+        # ---- preview and controls live beside each other; opening a panel resizes the preview
+        # instead of laying a translucent popup over the shape.
+        content = QWidget()
+        self.content_widget = content
+        content_row = QHBoxLayout(content)
+        self.content_row = content_row
+        content_row.setContentsMargins(0, 0, 0, 0)
+        content_row.setSpacing(0)
         self.view = RenderView()
         self.view.markerPressed.connect(self._select_light)
         self.view.markerDragged.connect(self._on_marker_drag)
         self.view.released.connect(lambda: self._schedule())
         self.view.picked.connect(self._on_pick)
-        lay.addWidget(self.view, 1)
+        content_row.addWidget(self.view, 1)
+        self.control_panel = QFrame()
+        self.control_panel.setObjectName("controlpanel")
+        self.control_panel.setFixedWidth(280)
+        self.control_panel.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+        )
+        self.control_layout = QVBoxLayout(self.control_panel)
+        self.control_layout.setContentsMargins(4, 4, 4, 4)
+        self.control_layout.setSpacing(0)
+        self.control_panel.setVisible(False)
+        self._compact_layout = None
+        content_row.addWidget(self.control_panel)
+        lay.addWidget(content, 1)
         self._build_material_popup()
         self._build_render_popup()
         self._build_lights_popup()
@@ -1411,6 +1435,7 @@ class ZPickerDocker(DockWidget):
         self._timer.timeout.connect(self._render)
         self._sync_ui()
         self.time_bar.setVisible(self.ui["time_bar"])
+        self._update_responsive_layout()
         self._schedule()
 
     def canvasChanged(self, canvas):
@@ -1418,10 +1443,13 @@ class ZPickerDocker(DockWidget):
 
     # ---------------------------------------------------------------- panels
     def _register_overlay(self, widget, anchor):
-        self.view.overlays.append((widget, anchor))
+        if isinstance(widget, Popup):
+            self.control_layout.addWidget(widget, 1)
+        else:
+            self.view.overlays.append((widget, anchor))
 
     def _build_material_popup(self):
-        self.mat_popup, pl = popup("MATERIAL", self.view, self._reset_material)
+        self.mat_popup, pl = popup("MATERIAL", self.control_panel, self._reset_material)
         row = QHBoxLayout()
         label = QLabel("BASE COLOR")
         label.setObjectName("head")
@@ -1460,47 +1488,41 @@ class ZPickerDocker(DockWidget):
             harmony.addWidget(button)
         harmony.addStretch(1)
         pl.addLayout(harmony)
-        material_head = QLabel("QUICK MATERIAL · CLICK TO APPLY")
-        material_head.setObjectName("head")
-        pl.addWidget(material_head)
-        materials = QGridLayout()
-        materials.setContentsMargins(0, 0, 0, 2)
-        materials.setHorizontalSpacing(5)
-        materials.setVerticalSpacing(5)
-        self.material_preset_buttons = {}
-        for index, name in enumerate(MATERIAL_PRESETS):
-            button = QPushButton(name.upper())
-            button.setObjectName("flat")
-            button.setToolTip("Apply the %s material settings" % name.lower())
-            button.clicked.connect(
-                lambda _=False, name=name: self._apply_material_preset(name)
+        preset_row = QHBoxLayout()
+        preset_row.addWidget(QLabel("QUICK MATERIAL"))
+        self.material_preset_box = QComboBox()
+        self.material_preset_box.addItems(MATERIAL_PRESETS)
+        self.material_preset_box.setToolTip("Choose and apply a material preset")
+        self.material_preset_box.activated.connect(
+            lambda index: self._apply_material_preset(
+                self.material_preset_box.itemText(index)
             )
-            self.material_preset_buttons[name] = button
-            materials.addWidget(button, index // 3, index % 3)
-        pl.addLayout(materials)
+        )
+        preset_row.addWidget(self.material_preset_box, 1)
+        pl.addLayout(preset_row)
         self._add_rows(pl, MATERIAL_TOP)
         self._add_sections(pl, MATERIAL_SECTIONS)
         self._register_overlay(self.mat_popup, "left")
 
     def _build_presets_popup(self):
-        self.presets_popup, pl = popup("PRESETS", self.view)
+        self.presets_popup, pl = popup("PRESETS", self.control_panel)
         tabs = QTabWidget()
 
         setup_page = QWidget()
         setup_layout = QVBoxLayout(setup_page)
         setup_layout.setContentsMargins(4, 8, 4, 4)
         setup_layout.setSpacing(6)
-        setup_layout.addWidget(
-            QLabel("Stores the current color, material, world, lights and time.")
-        )
+        setup_description = QLabel("Color, material, world, lights and time")
+        setup_description.setWordWrap(True)
+        setup_layout.addWidget(setup_description)
         setup_name_row = QHBoxLayout()
         self.setup_name = QLineEdit()
         self.setup_name.setPlaceholderText("New setup name")
         save_setup = QPushButton("SAVE CURRENT SETUP")
         save_setup.clicked.connect(self._save_setup)
-        setup_name_row.addWidget(self.setup_name, 1)
-        setup_name_row.addWidget(save_setup)
+        setup_name_row.addWidget(self.setup_name)
         setup_layout.addLayout(setup_name_row)
+        setup_layout.addWidget(save_setup)
         setup_row = QHBoxLayout()
         self.setup_box = QComboBox()
         load_setup = QPushButton("LOAD")
@@ -1517,17 +1539,17 @@ class ZPickerDocker(DockWidget):
         rig_layout = QVBoxLayout(rig_page)
         rig_layout.setContentsMargins(4, 8, 4, 4)
         rig_layout.setSpacing(6)
-        rig_layout.addWidget(
-            QLabel("Stores light positions, colors, powers and options only.")
-        )
+        rig_description = QLabel("Light positions, colors, powers and options only")
+        rig_description.setWordWrap(True)
+        rig_layout.addWidget(rig_description)
         rig_name_row = QHBoxLayout()
         self.rig_name = QLineEdit()
         self.rig_name.setPlaceholderText("New light rig name")
         save_rig = QPushButton("SAVE CURRENT RIG")
         save_rig.clicked.connect(self._save_rig)
-        rig_name_row.addWidget(self.rig_name, 1)
-        rig_name_row.addWidget(save_rig)
+        rig_name_row.addWidget(self.rig_name)
         rig_layout.addLayout(rig_name_row)
+        rig_layout.addWidget(save_rig)
         rig_row = QHBoxLayout()
         self.rig_box = QComboBox()
         load_rig = QPushButton("LOAD")
@@ -1542,8 +1564,8 @@ class ZPickerDocker(DockWidget):
         pl.addWidget(tabs)
 
         files = QHBoxLayout()
-        export = QPushButton("EXPORT…")
-        load = QPushButton("IMPORT…")
+        export = QPushButton("EXPORT")
+        load = QPushButton("IMPORT")
         export.clicked.connect(self._export_presets)
         load.clicked.connect(self._import_presets)
         files.addWidget(export)
@@ -1553,7 +1575,9 @@ class ZPickerDocker(DockWidget):
         self._register_overlay(self.presets_popup, "right")
 
     def _build_render_popup(self):
-        self.render_popup, pl = popup("RENDER & WORLD", self.view, self._reset_render)
+        self.render_popup, pl = popup(
+            "RENDER & WORLD", self.control_panel, self._reset_render
+        )
         self._add_sections(pl, RENDER_SECTIONS)
         self._register_overlay(self.render_popup, "left")
 
@@ -1710,12 +1734,13 @@ class ZPickerDocker(DockWidget):
         self._schedule()
 
     def _build_lights_popup(self):
-        self.lights_popup, pl = popup("LIGHTS", self.view)
+        self.lights_popup, pl = popup("LIGHTS", self.control_panel)
         tabs = QHBoxLayout()
         tabs.setSpacing(3)
         self.light_tabs = []
         for n, light in enumerate(scene.LIGHT_DEFAULTS, 1):
-            b = QPushButton("%d %s" % (n, light["name"]))
+            b = QPushButton(light["name"].upper())
+            b.setToolTip("Light %d · %s" % (n, light["name"]))
             b.setCheckable(True)
             b.clicked.connect(lambda _=False, n=n: self._select_light(n))
             self.light_tabs.append(b)
@@ -1781,7 +1806,7 @@ class ZPickerDocker(DockWidget):
         self._schedule()
 
     def _build_shape_popup(self):
-        self.shape_popup, pl = popup("SELECT SHAPE", self.view)
+        self.shape_popup, pl = popup("SELECT SHAPE", self.control_panel)
         self.shape_btns = {}
         for s in scene.SHAPES:
             b = QPushButton(shape_label(s))
@@ -1800,7 +1825,7 @@ class ZPickerDocker(DockWidget):
         self._register_overlay(self.shape_popup, "right")
 
     def _build_time_bar(self):
-        self.time_bar = QFrame(self.view)
+        self.time_bar = QFrame(self.widget())
         self.time_bar.setObjectName("timebar")
         tl = QVBoxLayout(self.time_bar)
         tl.setContentsMargins(8, 4, 8, 6)
@@ -1817,19 +1842,83 @@ class ZPickerDocker(DockWidget):
         tl.addWidget(labels)
         tl.addWidget(self.time_slider)
         self.time_bar.setVisible(True)
-        self._register_overlay(self.time_bar, "bottom")
+        self.root_layout.addWidget(self.time_bar)
 
     def _toggle_popup(self, btn):
         for b, pop in self.popups.items():
             on = b is btn and btn.isChecked()
             b.setChecked(on)
             pop.setVisible(on)
+        self.control_panel.setVisible(any(b.isChecked() for b in self.popups))
+        self._update_responsive_layout()
+        if self.control_panel.isVisible():
+            self.control_layout.activate()
+            self._fit_control_popup()
         self.view.layout_overlays()
+        self.view.updateGeometry()
+
+    def _fit_control_popup(self):
+        for popup_widget in self.popups.values():
+            if popup_widget.isVisible():
+                height = max(self.control_panel.height() - 8, 120)
+                popup_widget.fit(
+                    max(self.control_panel.width() - 8, Popup.COLUMN_WIDTH),
+                    height,
+                    fill_width=bool(self._compact_layout),
+                )
+                if not self._compact_layout:
+                    popup_widget.setFixedWidth(
+                        max(self.control_panel.width() - 8, 240)
+                    )
+                popup_widget.setFixedHeight(height)
+                break
+
+    def _update_responsive_layout(self):
+        width = self.width()
+        if self._compact_layout is None:
+            compact = width < 680
+        elif self._compact_layout:
+            compact = width < 720
+        else:
+            compact = width < 620
+        if compact != self._compact_layout:
+            direction = (
+                QBoxLayout.Direction.TopToBottom
+                if compact
+                else QBoxLayout.Direction.LeftToRight
+            )
+            self.content_row.setDirection(direction)
+            self._compact_layout = compact
+        if compact:
+            self.control_panel.setMinimumWidth(0)
+            self.control_panel.setMaximumWidth(16777215)
+            self.control_panel.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+            )
+            if self.control_panel.height() != 170:
+                self.control_panel.setFixedHeight(170)
+        else:
+            self.control_panel.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding
+            )
+            if self.control_panel.width() != 280:
+                self.control_panel.setFixedWidth(280)
+            if self.control_panel.maximumHeight() != 16777215:
+                self.control_panel.setMinimumHeight(0)
+                self.control_panel.setMaximumHeight(16777215)
+        self.content_row.activate()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "control_panel"):
+            self._update_responsive_layout()
+            if self.control_panel.isVisible():
+                self.control_layout.activate()
+                self._fit_control_popup()
 
     def _toggle_time_bar(self, on):
         self.ui["time_bar"] = bool(on)
         self.time_bar.setVisible(bool(on))
-        self.view.layout_overlays()
         self._save_state()
 
     def _toggle_channels(self, on):
